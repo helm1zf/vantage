@@ -1,4 +1,4 @@
-// F03 System check: one dialog that shows what this computer still needs (Python, libraries, Chrome/Edge, Claude Code, disk, path)
+// F03 System check: one dialog that shows what this computer still needs (Python, libraries, Chrome/Edge, the active AI provider, disk, path)
 // with a "Fix with Nova" button on each failed row. Replaces the manual "install tools" steps in the old first run.
 (function(){
   const css = document.createElement("style");
@@ -24,11 +24,21 @@
     // Whatever doctor.py printed, only a list of checks is shown; anything else is "not available" (an old kit, a script that failed).
     const rows = data && Array.isArray(data.checks) ? data.checks.filter(c => c && typeof c === "object" && (c.label || c.id)) : [];
     if (!rows.length) return toast(ft("System check is not available yet. Update Vantage first.", "Der Systemcheck ist noch nicht verfügbar. Aktualisiere zuerst Vantage.", "Cek sistem belum tersedia. Perbarui Vantage dulu."));
+    const cliIndex = rows.findIndex(c => c.id === "claude");
+    if (cliIndex >= 0){
+      const status = await novaCheck();
+      rows[cliIndex] = {id:"ai_provider", label:novaProviderName(novaProvider()), ok:status?.logged_in,
+        detail: status?.logged_in ? status.version : status?.installed
+          ? ft("Sign-in required", "Anmeldung erforderlich", "Perlu masuk")
+          : ft("Not installed", "Nicht installiert", "Belum terpasang")};
+    }
     data = {checks: rows};
     const bad = data.checks.filter(c => !c.ok);
     const html = `<div class="doc-sum">${bad.length ? bad.length + ft(bad.length > 1 ? " things to fix" : " thing to fix", bad.length > 1 ? " Punkte zu beheben" : " Punkt zu beheben", " hal perlu diperbaiki") : ft("Everything is ready.", "Alles ist bereit.", "Semuanya sudah siap.")}</div>` +
-      data.checks.map(c => `<div class="doc-row${c.ok ? "" : " bad"}"><i class="doc-dot"></i><span>${esc(c.label || c.id)}<small>${esc(c.detail || "")}</small></span>${c.ok ? "" : `<button class="btn sm" data-docfix="${esc(c.id)}" data-fixtext="${esc(c.fix)}">Fix with Nova</button>`}</div>`).join("");
+      data.checks.map(c => `<div class="doc-row${c.ok ? "" : " bad"}"><i class="doc-dot"></i><span>${esc(c.label || c.id)}<small>${esc(c.detail || "")}</small></span>${c.ok ? "" : c.id === "ai_provider" ? `<button class="btn sm" data-docconnect>${esc(ft("Open Nova", "Nova öffnen", "Buka Nova"))}</button>` : `<button class="btn sm" data-docfix="${esc(c.id)}" data-fixtext="${esc(c.fix)}">Fix with Nova</button>`}</div>`).join("");
     dialog({title:"System check", html, ok:"Close", no:false});
+    const connect = $("dlgSheet").querySelector("[data-docconnect]");
+    if (connect) connect.onclick = () => { $("dlg").hidden = true; dockOpen("nova"); };
     $("dlgSheet").querySelectorAll("[data-docfix]").forEach(b => b.onclick = () => { $("dlg").hidden = true; sendNow(ft(`Nova, my system check says this is not ready: ${b.dataset.fixtext}. Please fix exactly that for me (ask before installing anything).`, `Nova, mein Systemcheck sagt, das ist nicht bereit: ${b.dataset.fixtext}. Bitte behebe genau das für mich (frag, bevor du etwas installierst).`, `Nova, cek sistemku bilang ini belum siap: ${b.dataset.fixtext}. Tolong perbaiki persis itu untukku (tanya dulu sebelum memasang apa pun).`), "nova"); });
   }
   function hook(view){

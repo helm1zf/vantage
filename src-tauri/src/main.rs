@@ -3,6 +3,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod nova;
+mod provider;
 mod sched;
 mod kit_update;
 mod pyfind;

@@ -19,5 +19,43 @@ const {launch}=require('./harness.js'); let ok=0,bad=0; const t=(c,m)=>{ require
  t(await p.evaluate(()=>lang==='de'&&prefs.lang==='de'&&/Darstellung/.test(document.getElementById('view').innerText)),'language changes the page at once and is saved');
  t(!r.errs.length,'no page errors: '+r.errs.join('|'));
  await r.b.close();
+ const sessions={nova:{id:'claude-session'},'codex:nova':{id:'00000000-0000-0000-0000-000000000001'}};
+ const codex=await launch({prefs:{nova_sessions:sessions},extra:{nova_status_by_provider:{claude:{installed:false,logged_in:false},codex:{installed:false,logged_in:false}}}});
+ const cp=codex.p;
+ await cp.click('nav a[data-view="settings"]');
+ await cp.click('#stProviderOpen');
+ await cp.click('#dock [data-provider="codex"]');
+ await cp.click('#dock [data-nw="codex-docs"]');
+ t(await cp.evaluate(()=>__prefs.ai_provider==='codex'&&__calls.some(c=>c.cmd==='open_url'&&c.args.url==='https://developers.openai.com/codex/cli/')),'the AI provider choice saves Codex and opens its official installation page');
+ await cp.evaluate(()=>{ __extra.nova_status_by_provider.codex={installed:true,logged_in:false}; });
+ await cp.click('#dock [data-nw="recheck"]');
+ await cp.click('#dock [data-nw="login"]');
+ t(await cp.evaluate(()=>__calls.some(c=>c.cmd==='nova_login'&&c.args.root==='/x/pengguna')),'Codex sign-in uses the current Vantage folder');
+ await cp.evaluate(()=>{ __extra.nova_status_by_provider.codex.logged_in=true; });
+ await cp.click('#dock [data-nw="recheck"]');
+ await cp.locator('#dock .nw-ta[data-id="nova"]').waitFor();
+ t(await cp.locator('#dock .nw-log').innerText().then(s=>s.includes('Hai! Ada yang mau dibahas?')),'Codex opens the existing chat history');
+ await cp.evaluate(async()=>{
+   const s=__prefs.nova_sessions['codex:nova']; Object.assign(s,{day:novaDay(),last:Date.now(),turns:1});
+   await novaSend('Update my progress');
+ });
+ t(await cp.evaluate(()=>{
+   const send=__calls.find(c=>c.cmd==='nova_send');
+   return send?.args.aiProvider==='codex'&&send.args.session===__prefs.nova_sessions['codex:nova'].id&&!__calls.some(c=>c.cmd==='nova_quick');
+ }),'Codex resumes its own session without starting the Claude quick reply');
+ await cp.evaluate(()=>{
+   const e=(ev)=>__h['nova-event']({payload:{thread:'nova',ev}});
+   e({type:'codex_session',id:'00000000-0000-0000-0000-000000000001'});
+   e({type:'codex_message',text:'Progress updated.'});
+   e({type:'codex_usage',usage:{input_tokens:20,cached_input_tokens:4,output_tokens:6}});
+   __h['nova-done']({payload:{thread:'nova',code:0}});
+ });
+ await cp.waitForFunction(()=>__prefs.nova_sessions['codex:nova'].turns===2);
+ t(await cp.locator('#dock .nw-log').innerText().then(s=>s.includes('Progress updated.')&&s.includes('Codex · 26 tokens')&&!s.includes('≈$')),'Codex replies show per-turn token counts');
+ await cp.selectOption('#stProvider','claude');
+ await cp.waitForFunction(()=>__prefs.ai_provider==='claude');
+ t(await cp.evaluate(()=>__prefs.nova_sessions.nova.id==='claude-session'&&!!__prefs.nova_sessions['codex:nova']),'switching the AI provider in Settings preserves both sessions');
+ t(!codex.errs.length,'the Codex setup and reply have no page errors');
+ await codex.b.close();
  console.log(`settings.js: ${ok} ok, ${bad} failed`); process.exit(bad?1:0);
 })();

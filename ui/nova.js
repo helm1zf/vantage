@@ -1,4 +1,4 @@
-// Nova tab (prototype): four chats like a messenger, through the user's own Claude Code (nova.rs).
+// Nova chats use the local CLI selected for this Vantage folder.
 //  - Nova: manager / assistant, the place to ask when unsure.
 //  - Raka: profile and experience (runs as the raka agent).
 //  - Lamaran: group with Sinta, Arga, Bayu and Tari; Nova coordinates, each member's step shows as their own bubble.
@@ -107,6 +107,10 @@ async function novaUiLoad(){
 function novaUiSave(){ invoke("prefs_set", {root:folder, key:"nova_ui", value:nova.ui}).catch(() => {}); }
 // Repaint wherever the chat is shown: the full-screen view, or the dock windows and the embedded chats on the pages.
 function novaRefresh(id){ if (state.view === "nova") novaRender(); else if (typeof dockRefresh === "function") dockRefresh(id); }
+const novaProvider = () => prefs.ai_provider === "codex" ? "codex" : "claude";
+const novaProviderName = (provider) => provider === "codex" ? "Codex CLI" : "Claude Code";
+const novaConnection = () => (nova.cliRoot === folder && nova.cliProvider === novaProvider()) ? nova.cli : null;
+const novaReady = () => !!novaConnection()?.logged_in;
 const novaSt = (id) => nova.chats[id] || (nova.chats[id] = {msgs:null, run:null, unread:false});
 
 // ---- Files in the chat, like a messenger: drop a file ON a chat, paste a picture, or press the paper clip.
@@ -218,12 +222,16 @@ async function novaAppVer(){
 // A message that names a member ("@Sinta ..." or "Arga: ...") in the group goes straight to that member, not through Nova.
 const NOVA_MEMBER_RE = /(?:^|\s)@(sinta|arga|bayu|tari)\b|^\s*(sinta|arga|bayu|tari)\s*[:,]/i;
 const novaRoute = (text) => { const m = NOVA_MEMBER_RE.exec(text || ""); return m ? (m[1] || m[2]).toLowerCase() : ""; };
-async function novaSessions(){
-  try { const p = await invoke("prefs_get", {root:folder}); return (p && p.nova_sessions) || {}; } catch { return {}; }
+async function novaSessions(root){
+  try { const p = await invoke("prefs_get", {root}); return (p && p.nova_sessions) || {}; } catch { return {}; }
 }
-async function novaSetSession(chat, v){
-  const all = await novaSessions(); all[chat] = v;
-  try { await invoke("prefs_set", {root:folder, key:"nova_sessions", value:all}); } catch {}
+let novaSessionWrites = Promise.resolve();
+function novaSetSession(root, chat, v){
+  novaSessionWrites = novaSessionWrites.then(async () => {
+    const all = await novaSessions(root);
+    if (v) all[chat] = v; else delete all[chat];
+    try { await invoke("prefs_set", {root, key:"nova_sessions", value:all}); } catch {}
+  });
 }
 
 // Small, safe Markdown: escape first, then bold, code, headings, bullets, https links and PDF files (open on click).
@@ -268,12 +276,13 @@ const novaUsd = (c) => "≈$" + (c < 0.01 ? c.toFixed(4) : c.toFixed(2));
 // Under a reply: "⚡ Haiku · 1.2k tokens · ≈$0.0010", plus who actually worked on it.
 // With a Pro/Max plan the dollar figure is only Claude Code's API-price estimate; what the user actually spends is a
 // share of the 5-hour and weekly limits, so that is what the label shows (the dollar estimate stays in the tooltip).
-const novaPlan = () => !!(nova.cli && nova.cli.method === "claude.ai");
+const novaPlan = () => novaConnection()?.method === "claude.ai";
 const novaPct = (x) => x == null ? "" : x < 0.005 ? "<1%" : Math.round(x * 100) + "%";
 function novaMeta(m){
   if (!m.use) return "";
   const who = m.byAgent ? Object.entries(m.byAgent).sort((a, b) => b[1] - a[1]).map(([a, n]) => `${NOVA_WHO[a] || (a === "nova" ? "Nova" : a)} ${novaTok(n)}`).join(" · ") : (m.used || []).map(a => NOVA_WHO[a] || a).join(", ");
   const tok = novaTok(m.use.tokens) + " tokens" + (m.use.cached ? ` (${novaTok(m.use.cached)} cached)` : "");
+  if (m.use.provider === "codex") return `<div class="wa-meta">Codex · ${tok}</div>`;
   const lim = m.use.lim, share = novaPlan() && lim ? `${novaPct(lim.five)} ${trText("of 5h")} · ${novaPct(lim.week)} ${trText("weekly")}` : novaUsd(m.use.cost);
   return `<div class="wa-meta" title="${esc(novaUsd(m.use.cost) + " (API price estimate)")}">${m.quick ? "⚡ " : ""}${esc(novaModel(m.use.model))} · ${esc(share)} · ${tok}` +
     (m.use.check ? " · incl. Haiku check" : "") + (who ? ` · ${esc(who)}` : "") + `</div>`;
@@ -285,12 +294,14 @@ function novaByAgent(r){
 }
 // Today's total for one chat, in its header.
 function novaToday(c){
-  let t = 0, cost = 0, five = 0, n = 0;
+  let t = 0, cost = 0, five = 0, n = 0, codexTokens = 0;
   // App notes repeat the cost of the reply they belong to, so they are not counted again.
   for (const m of novaSt(c.id).msgs || []) if (m.use && m.role !== "app" && novaDay(m.at) === novaDay()){
+    if (m.use.provider === "codex"){ codexTokens += m.use.tokens; continue; }
     t += m.use.tokens; cost += m.use.cost;
     if (m.use.lim && m.use.lim.five != null){ five += m.use.lim.five; n++; }
   }
+  if (novaProvider() === "codex") return codexTokens ? `${trText("Today")}: ${novaTok(codexTokens)} tokens` : "";
   if (!t) return "";
   return `${trText("Today")}: ` + (novaPlan() && n ? `${novaPct(five)} ${trText("of 5h")}` : novaUsd(cost)) + ` · ${novaTok(t)} tokens`;
 }
@@ -352,14 +363,28 @@ function novaStatus(c){
   return `<span>typing…</span>`;
 }
 
+const NOVA_CODEX_DOCS = "https://developers.openai.com/codex/cli/";
 function novaSetup(){
-  const c = nova.cli;
-  if (!c) return `<section class="panel nsetup"><div class="empty"><i class="spin"></i> Checking Claude Code…</div></section>`;
-  if (!c.installed) return `<section class="panel nsetup"><div class="empty"><b>Connect Claude</b><br>Nova runs on Claude Code, Anthropic's official app for your Claude account. Vantage installs it for you with Anthropic's own installer. You do this once.<br><br>` +
-    `<button class="btn primary" data-nw="install"${nova.checking ? " disabled" : ""}>${nova.checking ? "Installing…" : "Install Claude Code"}</button></div></section>`;
-  return `<section class="panel nsetup"><div class="empty"><b>Sign in to Claude</b><br>Sign in with your Claude account (Pro or Max) on Claude's own page. Vantage never sees your password or your account.<br><br>` +
-    `<button class="btn primary" data-nw="login">Sign in to Claude</button> <button class="btn" data-nw="recheck">I signed in</button>` +
-    (nova.login ? `<div class="wa-note" data-notr>${novaMd(nova.login)}</div>` : "") + `</div></section>`;
+  const active = novaProvider(), c = novaConnection();
+  const choice = `<div role="group" aria-label="${esc(ft("AI provider", "KI-Anbieter", "Penyedia AI"))}">${["claude", "codex"].map(p =>
+    `<button class="btn" data-nw="provider" data-provider="${p}" aria-pressed="${p === active}"${p === active ? " disabled" : ""}>${novaProviderName(p)}</button>`).join(" ")}</div><br>`;
+  let body;
+  if (!c) body = `<i class="spin"></i> ${esc(ft("Checking connection…", "Verbindung wird geprüft…", "Mengecek koneksi…"))}`;
+  else if (active === "codex") {
+    body = c.installed
+      ? `<b>${esc(ft("Sign in with ChatGPT", "Mit ChatGPT anmelden", "Masuk dengan ChatGPT"))}</b><br>${esc(ft("Codex CLI opens the sign-in page in your browser.", "Codex CLI öffnet die Anmeldeseite im Browser.", "Codex CLI membuka halaman masuk di browser kamu."))}<br><br><button class="btn primary" data-nw="login">${esc(ft("Sign in with ChatGPT", "Mit ChatGPT anmelden", "Masuk dengan ChatGPT"))}</button>`
+      : `<b>${esc(ft("Install Codex CLI", "Codex CLI installieren", "Pasang Codex CLI"))}</b><br>${esc(ft("Follow the official installation steps, then check again here.", "Folge der offiziellen Installationsanleitung und prüfe hier erneut.", "Ikuti panduan instalasi resmi, lalu cek lagi di sini."))}<br><br><button class="btn primary" data-nw="codex-docs">${esc(ft("Install Codex CLI", "Codex CLI installieren", "Pasang Codex CLI"))}</button>`;
+    body += ` <button class="btn" data-nw="recheck">${esc(c.installed ? trText("I signed in") : ft("Check again", "Erneut prüfen", "Cek lagi"))}</button>`;
+  } else if (!c.installed) {
+    body = `<b>Connect Claude</b><br>Nova runs on Claude Code, Anthropic's official app for your Claude account. Vantage installs it for you with Anthropic's own installer. You do this once.<br><br>` +
+      `<button class="btn primary" data-nw="install"${nova.checking ? " disabled" : ""}>${nova.checking ? "Installing…" : "Install Claude Code"}</button>`;
+  } else {
+    body = `<b>Sign in to Claude</b><br>Sign in with your Claude account (Pro or Max) on Claude's own page. Vantage never sees your password or your account.<br><br>` +
+      `<button class="btn primary" data-nw="login">Sign in to Claude</button> <button class="btn" data-nw="recheck">I signed in</button>`;
+  }
+  const login = nova.login && nova.login.root === folder && nova.login.provider === active ? nova.login.url : "";
+  if (login) body += `<div class="wa-note"><button class="btn" data-nw="login-link" data-url="${esc(login)}">${esc(ft("Open sign-in page", "Anmeldeseite öffnen", "Buka halaman masuk"))}</button></div>`;
+  return `<section class="panel nsetup"><div class="empty">${choice}${body}</div></section>`;
 }
 
 function novaAvatar(c){
@@ -421,9 +446,9 @@ function novaLogHtml(c){
 
 async function novaRender(){
   if ($("dock")) $("dock").hidden = true;   // full screen replaces the corner chat
-  if (!nova.cli || !nova.cli.installed || !nova.cli.logged_in){
+  if (!novaReady()){
     $("view").innerHTML = `<div class="wa">${novaSetup()}</div>`;
-    if (!nova.cli && !nova.checking) novaCheck();
+    if (!novaConnection() && !nova.checking) novaCheck();
     return novaWire();
   }
   await novaLoad();
@@ -492,39 +517,75 @@ function novaLogClick(e, chat){
 function novaBadge(){ if (typeof dockBadge === "function") dockBadge(); }
 
 async function novaCheck(){
+  if (!folder) return;
+  const root = folder, provider = novaProvider();
   nova.checking = true;
-  try { nova.cli = await invoke("nova_status"); } catch (e){ nova.cli = {installed:false}; toast(String(e)); }
-  nova.checking = false;
+  try {
+    const status = await invoke("nova_status", {root});
+    if (folder === root && novaProvider() === provider && (!status.provider || status.provider === provider)) {
+      Object.assign(nova, {cli:status, cliRoot:root, cliProvider:provider});
+    }
+  } catch (e){
+    if (folder === root && novaProvider() === provider) {
+      Object.assign(nova, {cli:{installed:false}, cliRoot:root, cliProvider:provider});
+      toast(String(e));
+    }
+  } finally { nova.checking = false; }
   novaRefresh();
+  return novaConnection();
+}
+
+async function novaSelectProvider(value){
+  if (!["claude", "codex"].includes(value) || !folder || value === novaProvider()) return false;
+  const root = folder;
+  try { await invoke("prefs_set", {root, key:"ai_provider", value}); }
+  catch (e){ toast(String(e)); return false; }
+  if (folder !== root) return false;
+  prefs.ai_provider = value;
+  clearInterval(novaLoginPoll);
+  nova.login = null;
+  nova.cli = null;
+  novaRefresh();
+  return true;
 }
 
 async function novaInstall(){
+  if (novaProvider() !== "claude") return;
   nova.checking = true; novaRefresh();
   try { await invoke("nova_install"); toast("Claude Code is installed."); }
   catch (e){ const f = friendlyError(e); dialog({title:"Claude Code could not be installed", text:f !== String(e) ? f : String(e).slice(-600), ok:"Close"}); }
   nova.checking = false; nova.cli = null; novaRefresh();
 }
 
-// Claude Code opens Claude's login page in the browser; this page checks every few seconds until it is done.
 let novaLoginPoll = 0;
 async function novaLogin(){
+  const root = folder, provider = novaProvider();
   nova.login = null;
-  try { await invoke("nova_login"); } catch (e){ return toast(friendlyError(e)); }
-  toast("Claude's sign-in page opens in your browser.");
+  try { await invoke("nova_login", {root}); } catch (e){ return toast(friendlyError(e)); }
+  if (root !== folder || provider !== novaProvider()) return;
+  toast(provider === "claude" ? "Claude's sign-in page opens in your browser." : ft("Your browser will open the ChatGPT sign-in page.", "Die ChatGPT-Anmeldeseite öffnet sich im Browser.", "Halaman masuk ChatGPT akan terbuka di browser kamu."));
   clearInterval(novaLoginPoll);
   const until = Date.now() + 5 * 60 * 1000;
-  novaLoginPoll = setInterval(async () => {
-    let s = null; try { s = await invoke("nova_status"); } catch {}
-    if ((s && s.logged_in) || Date.now() > until){
-      clearInterval(novaLoginPoll);
-      if (s){ nova.cli = s; novaRefresh(); }
-      if (!(s && s.logged_in)) toast(ft("Not signed in yet. Press Sign in again when you are ready.", "Noch nicht angemeldet. Drücke erneut auf Anmelden, wenn du so weit bist.", "Belum masuk. Tekan Masuk lagi kalau sudah siap."));
+  const poll = setInterval(async () => {
+    let status;
+    try { status = await invoke("nova_status", {root}); } catch {}
+    if (poll !== novaLoginPoll || folder !== root || provider !== novaProvider()) { clearInterval(poll); return; }
+    if (status && status.logged_in && (!status.provider || status.provider === provider)) {
+      clearInterval(poll);
+      Object.assign(nova, {cli:status, cliRoot:root, cliProvider:provider, login:null});
+      novaRefresh();
+    } else if (Date.now() > until){
+      clearInterval(poll);
+      toast(ft("Not signed in yet. Press Sign in again when you are ready.", "Noch nicht angemeldet. Drücke erneut auf Anmelden, wenn du so weit bist.", "Belum masuk. Tekan Masuk lagi kalau sudah siap."));
     }
   }, 3000);
+  novaLoginPoll = poll;
 }
 if (T && T.event) T.event.listen("nova-login", (e) => {
-  const url = (String(e.payload || "").match(/https:\/\/\S+/) || [])[0];
-  if (url){ nova.login = `If no browser opened: [open Claude's sign-in page](${url})`; novaRefresh(); }
+  const {root, provider, line} = e.payload || {};
+  if (folder !== root || novaProvider() !== provider) return;
+  const url = (String(line || "").match(/https:\/\/[^\s]+/) || [])[0];
+  if (url){ nova.login = {root, provider, url}; novaRefresh(); }
 });
 
 const novaLine = (m) => `[${novaDay(m.at)} ${novaTime(m.at)}] ${m.role === "user" ? "User" : m.role === "app" ? "Vantage app" : "You"}: ${novaMove(String(m.text || m.error || "")).text.slice(0, 700)}` +
@@ -568,22 +629,25 @@ async function novaSend(say, opts){
   if (att.some(f => f.busy)){ toast(trText("Still copying your file…")); return; }
   const files = att.map(f => NOVA_ATT_DIR + "/" + f.name);
   if ((!text && !files.length) || st.run || !folder) return;
+  const root = folder, provider = novaProvider();
   await novaLoad();
+  if (root !== folder || provider !== novaProvider() || st.run) return;
   // Who answers: a button or a named member goes straight to that member's own session; the rest goes to the chat's own agent (Nova for the group).
   const direct = opts.agent !== undefined ? opts.agent : (c.group ? novaRoute(text) : "");
-  const agent = direct || c.agent, skey = c.id + (direct ? "_" + direct : "");
+  const agent = direct || c.agent, skey = (provider === "codex" ? "codex:" : "") + c.id + (direct ? "_" + direct : "");
   const m = {role:"user", text, at:Date.now()};
   if (files.length) m.files = files;
   st.msgs.push(m); novaKeep(c.id, m);
   if (say === undefined){ st.draft = ""; if (ta) ta.value = ""; nova.att[c.id] = []; }
-  st.run = {text:"", task:null, streamed:false, used:[], tidy:!!opts.tidy, limStart:novaLimNow(), agent:direct, skey, parents:{}, tk:{}};
+  st.run = {text:"", task:null, streamed:false, used:[], tidy:!!opts.tidy, limStart:novaLimNow(), agent:direct, skey, root, provider, parents:{}, tk:{}};
   if (state.view !== "inbox" || !opts.tidy) novaRefresh(c.id); else render();
-  const quick = opts.tidy || direct || files.length ? {text:""} : await novaQuick(c, st.msgs, text);
+  const quick = provider === "codex" || opts.tidy || direct || files.length ? {text:""} : await novaQuick(c, st.msgs, text);
   // The Haiku check is counted with the reply it led to.
   if (quick.use) st.run.use = Object.assign(quick.use, {check:!quick.text});
   if (quick.lim){ if (!st.run.limStart) st.run.limStart = quick.lim; st.run.limEnd = quick.lim; }
   if (quick.text){ st.run.text = quick.text; st.run.quick = true; return novaFinish(c.id); }
-  const s = (await novaSessions())[skey] || {}, ver = await novaAppVer();
+  await novaSessionWrites;
+  const s = (await novaSessions(root))[skey] || {}, ver = await novaAppVer();
   st.run.ver = ver;
   const fresh = !s.id || s.day !== novaDay() || (s.turns || 0) >= NOVA_MAX_TURNS || !s.last || Date.now() - s.last > NOVA_IDLE_MS;
   st.run.turns = fresh ? 0 : (s.turns || 0);
@@ -596,7 +660,7 @@ async function novaSend(say, opts){
   const context = (direct ? NOVA_DIRECT(NOVA_WHO[direct] || direct, c.group) : rules) + " " + novaReplyRule(c, direct, nova.ui.detail, !!opts.tidy) + (opts.tidy ? "\n\n" + NOVA_TIDY + listing : "") + (fresh ? "\n\n" + novaRecap(st.msgs) : "");
   const said = files.length ? novaAttNote(text, files) : text;
   const sendText = !fresh && s.id && ver && (s.ver || "") !== ver ? `(Vantage was updated to ${ver} since your last message. Your instructions and tools now are the current ones; where earlier replies in this conversation contradict them, follow the current ones. Carry on with the conversation.)\n\n${said}` : said;
-  try { await invoke("nova_send", {root:folder, thread:c.id, session:fresh ? "" : s.id, context, text:sendText, agent, model:"sonnet", preload:fresh,
+  try { await invoke("nova_send", {root, aiProvider:provider, attachments:att.map(f => f.name), thread:c.id, session:fresh ? "" : s.id, context, text:sendText, agent, model:"sonnet", preload:fresh,
     effort:opts.tidy ? "low" : (c.effort || ""), budget:c.budget || 1.5, extraAllowed:[...new Set([...(nova.ui.allow || []), ...(opts.extra || [])])]}); }   // the Inbox tidy-up is sorting by rules: low effort
   catch (e){
     // The previous reply of this chat is still running (the page lost track of it): keep the chat busy, do not show an error.
@@ -620,13 +684,13 @@ function novaWaitIdle(id){
 
 function novaFinish(id){
   const st = novaSt(id), r = st.run; if (!r) return;
-  const limUsed = novaLimDiff(r.limStart, r.limEnd);
+  const limUsed = r.provider === "codex" ? null : novaLimDiff(r.limStart, r.limEnd);
   if (r.cum){
     const p = r.prev || {tokens:0, cached:0, cost:0};
     const run = {tokens:Math.max(0, r.cum.tokens - p.tokens), cached:Math.max(0, (r.cum.cached || 0) - (p.cached || 0)), cost:Math.max(0, r.cum.cost - p.cost), model:r.cum.model};
     r.use = r.use ? Object.assign(novaAdd(r.use, run), {model:run.model}) : run;
-    if (r.sid) novaSetSession(r.skey || id, {id:r.sid, day:novaDay(), turns:(r.turns || 0) + 1, last:Date.now(), ver:r.ver || "", cum:{tokens:r.cum.tokens, cached:r.cum.cached || 0, cost:r.cum.cost}});
-  } else if (r.sid) novaSetSession(r.skey || id, {id:r.sid, day:novaDay(), turns:(r.turns || 0) + 1, last:Date.now(), ver:r.ver || ""});
+    if (r.sid) novaSetSession(r.root || folder, r.skey || id, {id:r.sid, day:novaDay(), turns:(r.turns || 0) + 1, last:Date.now(), ver:r.ver || "", cum:{tokens:r.cum.tokens, cached:r.cum.cached || 0, cost:r.cum.cost}});
+  } else if (r.sid && !r.error) novaSetSession(r.root || folder, r.skey || id, {id:r.sid, day:novaDay(), turns:(r.turns || 0) + 1, last:Date.now(), ver:r.ver || ""});
   if (r.use && limUsed) r.use.lim = limUsed;
   const m = Object.assign({role:"nova", text:r.text.trim(), at:Date.now()}, r.error ? {error:r.error} : {}, r.quick ? {quick:true} : {},
     r.use ? {use:r.use} : {}, r.agent ? {agent:r.agent} : {}, r.used.length ? {used:[...new Set(r.used)]} : {}, novaByAgent(r) ? {byAgent:novaByAgent(r)} : {}, (r.denied || []).some(x => x.cmd) ? {denied:r.denied.filter(x => x.cmd).map(x => x.cmd)} : {});
@@ -657,6 +721,16 @@ function novaPaint(id){
 if (T && T.event) T.event.listen("nova-event", (e) => {
   const {thread:id, ev} = e.payload || {}, st = nova.chats[id], r = st && st.run;
   if (!ev || !r) return;
+  if (ev.type.startsWith("codex_")){
+    if (ev.type === "codex_session") r.sid = ev.id;
+    else if (ev.type === "codex_message"){ r.text = ev.text || ""; r.task = null; }
+    else if (ev.type === "codex_activity") r.task = novaTask(ev.activity === "web_search" ? "WebSearch" : "Bash");
+    else if (ev.type === "codex_usage"){
+      const u = ev.usage || {};
+      r.use = {provider:"codex", tokens:(u.input_tokens || 0) + (u.output_tokens || 0), cached:u.cached_input_tokens || 0};
+    } else if (ev.type === "codex_failure") r.error = ev.message || "No answer.";
+    return novaPaint(id);
+  }
   if (ev.type === "rate_limit_event"){
     const l = novaLimits(ev.rate_limit_info);
     if (l){ if (!r.limStart) r.limStart = l; r.limEnd = l; }
@@ -710,9 +784,12 @@ if (T && T.event) T.event.listen("nova-event", (e) => {
 if (T && T.event) T.event.listen("nova-done", (e) => {
   const {thread:id, code, stderr} = e.payload || {}, st = nova.chats[id], r = st && st.run;
   if (!r) return;
-  if (!r.text && !r.error) r.error = r.stub ? "The earlier request has finished. Ask again if you do not see its result." : code === null ? "Stopped." : (stderr || "No answer.").slice(-400);
+  if ((!r.text || (r.provider === "codex" && code !== 0)) && !r.error) r.error = r.stub ? "The earlier request has finished. Ask again if you do not see its result." : code === null ? "Stopped." : (stderr || "No answer.").slice(-400);
   // "Not logged in": back to the sign-in screen.
-  if (/not logged in|\/login/i.test(r.error || "")) nova.cli = null;
+  if (/not logged in|\/login|unauthorized|authentication/i.test(r.error || "") && r.provider === novaProvider()) nova.cli = null;
+  if (r.provider === "codex" && /no (?:recorded )?(?:session|rollout|thread)|(?:session|rollout|thread).{0,80}not found/i.test(r.error || "")) {
+    novaSetSession(r.root, r.skey, null);
+  }
   novaFinish(id);
 });
 
@@ -757,10 +834,12 @@ const NOVA_TIDY_ACK = {en:"Got your files from the Inbox. I'm sorting them now a
   de:"Deine Dateien aus der Inbox sind da. Ich sortiere sie jetzt und sage dir gleich, wo alles gelandet ist.",
   id:"File kamu dari Inbox udah aku terima. Lagi aku rapikan, nanti aku kabari semuanya masuk ke mana."};
 async function novaTidy(){
-  if (!nova.cli || !nova.cli.logged_in){ try { nova.cli = await invoke("nova_status"); } catch {} }
+  if (!novaReady()) await novaCheck();
   // Not connected yet: the Nova tab shows how to install Claude Code or sign in.
-  if (!nova.cli || !nova.cli.logged_in){
-    toast(!nova.cli || !nova.cli.installed
+  if (!novaReady()){
+    toast(novaProvider() === "codex"
+      ? ft("Connect Codex CLI to sort your files.", "Verbinde Codex CLI, um deine Dateien zu sortieren.", "Sambungkan Codex CLI untuk merapikan file kamu.")
+      : !novaConnection()?.installed
       ? ft("Claude Code is not installed yet: Raka needs it to sort your files. Opening the setup.", "Claude Code ist noch nicht installiert: Raka braucht es zum Sortieren. Die Einrichtung öffnet sich.", "Claude Code belum terpasang: Raka butuh itu untuk merapikan file. Membuka pengaturannya.")
       : ft("Claude Code is not logged in: Raka needs it to sort your files. Opening the sign-in.", "Claude Code ist nicht angemeldet: Raka braucht es zum Sortieren. Die Anmeldung öffnet sich.", "Claude Code belum login: Raka butuh itu untuk merapikan file. Membuka halaman login."));
     return dockOpen("raka");

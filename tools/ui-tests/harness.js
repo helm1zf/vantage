@@ -21,7 +21,7 @@ exports.launch = async function(opts={}){
     window.__prefs=Object.assign({tour:true,tourOff:true,lang:'en'},o.prefs||{});
     window.__TAURI__={core:{invoke:async(cmd,args)=>{ window.__calls.push({cmd,args}); switch(cmd){
       case 'scan': {const d=JSON.parse(JSON.stringify(MOCK)); d.reports=reps; if(o.inbox) d.inbox=o.inbox; if(o.scan) Object.assign(d,o.scan); const by=window.__extra&&window.__extra.scanByPath; if(by&&args&&by[args.path]) Object.assign(d,by[args.path]); return d;}
-      case 'nova_status': return (window.__extra&&window.__extra.nova_status)||{installed:true,logged_in:true};
+      case 'nova_status': {const provider=window.__prefs.ai_provider||'claude'; return {provider,...(window.__extra.nova_status_by_provider?.[provider]||window.__extra.nova_status||{installed:true,logged_in:true})};}
       case 'prefs_get': return window.__prefs; case 'prefs_set': window.__prefs[args.key]=args.value; return null;
       case 'nova_chat_load': return (logs[args.chat]||[]).slice(); case 'nova_quick': return {result:'WORK'}; case 'nova_send': return null;
       case 'master_cv': { const v=window.__extra&&window.__extra.master_cv; if(v&&v.__throw) throw v.__throw; return v||{files:[],cv_modified:0,raw_facts_modified:0}; } case 'skill_gaps': { const v=window.__extra&&window.__extra.skill_gaps; if(v&&v.__throw) throw v.__throw; return v||MOCK_GAPS; } case 'dir_files': return (window.__extra&&window.__extra.dir_files)||[];
