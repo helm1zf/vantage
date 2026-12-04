@@ -473,7 +473,7 @@ function settingsPage(){
     <section class="panel"><div class="head"><h2>${esc(ft("Appearance", "Darstellung", "Tampilan"))}</h2></div>
       ${row(ft("Theme", "Design", "Tema"), ft("Light, dark, or follow your computer.", "Hell, dunkel oder wie dein Computer.", "Terang, gelap, atau ikut komputermu."), sel("stTheme", [["system", ft("Automatic", "Automatisch", "Otomatis")], ["light", ft("Light", "Hell", "Terang")], ["dark", ft("Dark", "Dunkel", "Gelap")]], mode))}
       ${row(ft("Language", "Sprache", "Bahasa"), ft("The language of the app.", "Die Sprache der App.", "Bahasa aplikasi."), sel("stLang", LANGS.map(([k, n]) => [k, n]), lang))}</section>
-    <section class="panel"><div class="head"><h2>${esc(ft("AI provider", "KI-Anbieter", "Penyedia AI"))}</h2></div>
+    <section class="panel"><div class="head"><h2>${esc(trText("AI provider"))}</h2></div>
       ${row(ft("Chat and Morning Report", "Chat und Morgenbericht", "Chat dan Laporan Pagi"), ft("Choose which CLI runs your assistants for this folder.", "Wähle die CLI für die Assistenten in diesem Ordner.", "Pilih CLI yang menjalankan asisten untuk folder ini."), sel("stProvider", [["claude", "Claude Code"], ["codex", "Codex CLI"]], novaProvider()))}
       ${row(ft("Connection", "Verbindung", "Koneksi"), ft("Open Nova to set up or check your connection.", "Öffne Nova, um die Verbindung einzurichten oder zu prüfen.", "Buka Nova untuk menyiapkan atau mengecek koneksi."), `<button class="btn" id="stProviderOpen">${esc(ft("Open Nova", "Nova öffnen", "Buka Nova"))}</button>`)}</section>
     <section class="panel"><div class="head"><h2>${esc(ft("Reminders and help", "Erinnerungen und Hilfe", "Pengingat dan bantuan"))}</h2></div>

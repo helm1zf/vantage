@@ -49,7 +49,7 @@ posisi working student, magang, dan entry-level di Jerman; bagian yang tidak ber
    `%USERPROFILE%\Vantage`) dan menanyakan nama lengkapmu. File yang dibutuhkan sudah ada di dalam aplikasi.
 3. Di chat **Nova**, pilih **Claude Code** atau **Codex CLI**. Vantage memasang Claude Code dan membuka halaman masuk untuk Claude Pro atau Max.
    Untuk Codex, pasang [Codex CLI resmi](https://developers.openai.com/codex/cli/) lalu pilih **Masuk dengan ChatGPT**,
-   atau pakai sesi masuk Codex CLI yang sudah ada. Ubah pilihan per folder Vantage lewat **Setelan → Penyedia AI**.
+   atau pakai sesi masuk Codex CLI yang sudah ada. Setelah instalasi, pilih **Cek lagi** di Nova. Kalau Vantage di Windows masih menampilkan tombol instalasi, buka ulang Vantage agar aplikasi membaca PATH yang baru. Ubah pilihan per folder Vantage lewat **Setelan → Penyedia AI**.
 
 Supaya Claude yang mengerjakan langkah 1 dan 2, buka **Code** di aplikasi Claude dan kirim
 `Please install Vantage from this link: https://github.com/helm1zf/vantage`. Langkah yang diikutinya ada di [INSTALL.md](INSTALL.md).

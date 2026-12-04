@@ -366,13 +366,14 @@ function novaStatus(c){
 const NOVA_CODEX_DOCS = "https://developers.openai.com/codex/cli/";
 function novaSetup(){
   const active = novaProvider(), c = novaConnection();
-  const choice = `<div role="group" aria-label="${esc(ft("AI provider", "KI-Anbieter", "Penyedia AI"))}">${["claude", "codex"].map(p =>
+  const choice = `<div role="group" aria-label="${esc(trText("AI provider"))}">${["claude", "codex"].map(p =>
     `<button class="btn" data-nw="provider" data-provider="${p}" aria-pressed="${p === active}"${p === active ? " disabled" : ""}>${novaProviderName(p)}</button>`).join(" ")}</div><br>`;
+  const signingIn = !!nova.codexLoginRoot;
   let body;
   if (!c) body = `<i class="spin"></i> ${esc(ft("Checking connection…", "Verbindung wird geprüft…", "Mengecek koneksi…"))}`;
   else if (active === "codex") {
     body = c.installed
-      ? `<b>${esc(ft("Sign in with ChatGPT", "Mit ChatGPT anmelden", "Masuk dengan ChatGPT"))}</b><br>${esc(ft("Codex CLI opens the sign-in page in your browser.", "Codex CLI öffnet die Anmeldeseite im Browser.", "Codex CLI membuka halaman masuk di browser kamu."))}<br><br><button class="btn primary" data-nw="login">${esc(ft("Sign in with ChatGPT", "Mit ChatGPT anmelden", "Masuk dengan ChatGPT"))}</button>`
+      ? `<b>${esc(ft("Sign in with ChatGPT", "Mit ChatGPT anmelden", "Masuk dengan ChatGPT"))}</b><br>${esc(ft("Codex CLI opens the sign-in page in your browser.", "Codex CLI öffnet die Anmeldeseite im Browser.", "Codex CLI membuka halaman masuk di browser kamu."))}<br><br><button class="btn primary" data-nw="login"${signingIn ? " disabled" : ""}>${esc(signingIn ? ft("Signing in…", "Anmeldung läuft…", "Sedang masuk…") : ft("Sign in with ChatGPT", "Mit ChatGPT anmelden", "Masuk dengan ChatGPT"))}</button>`
       : `<b>${esc(ft("Install Codex CLI", "Codex CLI installieren", "Pasang Codex CLI"))}</b><br>${esc(ft("Follow the official installation steps, then check again here.", "Folge der offiziellen Installationsanleitung und prüfe hier erneut.", "Ikuti panduan instalasi resmi, lalu cek lagi di sini."))}<br><br><button class="btn primary" data-nw="codex-docs">${esc(ft("Install Codex CLI", "Codex CLI installieren", "Pasang Codex CLI"))}</button>`;
     body += ` <button class="btn" data-nw="recheck">${esc(c.installed ? trText("I signed in") : ft("Check again", "Erneut prüfen", "Cek lagi"))}</button>`;
   } else if (!c.installed) {
@@ -560,10 +561,22 @@ async function novaInstall(){
 let novaLoginPoll = 0;
 async function novaLogin(){
   const root = folder, provider = novaProvider();
+  if (provider === "codex") {
+    if (nova.codexLoginRoot) return;
+    nova.codexLoginRoot = root;
+    novaRefresh();
+  }
   nova.login = null;
-  try { await invoke("nova_login", {root}); } catch (e){ return toast(friendlyError(e)); }
+  try { await invoke("nova_login", {root}); }
+  catch (e){
+    if (nova.codexLoginRoot === root) nova.codexLoginRoot = null;
+    novaRefresh();
+    return toast(friendlyError(e));
+  }
+  if (provider === "codex" && nova.codexLoginRoot !== root) return;
   if (root !== folder || provider !== novaProvider()) return;
   toast(provider === "claude" ? "Claude's sign-in page opens in your browser." : ft("Your browser will open the ChatGPT sign-in page.", "Die ChatGPT-Anmeldeseite öffnet sich im Browser.", "Halaman masuk ChatGPT akan terbuka di browser kamu."));
+  if (provider === "codex") return;
   clearInterval(novaLoginPoll);
   const until = Date.now() + 5 * 60 * 1000;
   const poll = setInterval(async () => {
@@ -585,7 +598,28 @@ if (T && T.event) T.event.listen("nova-login", (e) => {
   const {root, provider, line} = e.payload || {};
   if (folder !== root || novaProvider() !== provider) return;
   const url = (String(line || "").match(/https:\/\/[^\s]+/) || [])[0];
-  if (url){ nova.login = {root, provider, url}; novaRefresh(); }
+  if (!url) return;
+  if (provider === "codex") {
+    if (nova.codexLoginRoot !== root) return;
+    try {
+      const parsed = new URL(url);
+      if (parsed.origin !== "https://auth.openai.com" || parsed.pathname !== "/oauth/authorize") return;
+    } catch { return; }
+  }
+  nova.login = {root, provider, url};
+  novaRefresh();
+});
+if (T && T.event) T.event.listen("nova-login-done", async (e) => {
+  const {root, success} = e.payload || {};
+  if (nova.codexLoginRoot !== root) return;
+  nova.codexLoginRoot = null;
+  if (!folder || novaProvider() !== "codex") return;
+  const currentFolder = folder;
+  nova.login = null;
+  const status = await novaCheck();
+  if (!success && folder === currentFolder && novaProvider() === "codex" && !status?.logged_in) {
+    toast(ft("Codex sign-in did not finish. Try again or run codex login in your terminal.", "Die Codex-Anmeldung wurde nicht abgeschlossen. Versuche es erneut oder führe codex login im Terminal aus.", "Login Codex belum selesai. Coba lagi atau jalankan codex login di terminal."));
+  }
 });
 
 const novaLine = (m) => `[${novaDay(m.at)} ${novaTime(m.at)}] ${m.role === "user" ? "User" : m.role === "app" ? "Vantage app" : "You"}: ${novaMove(String(m.text || m.error || "")).text.slice(0, 700)}` +

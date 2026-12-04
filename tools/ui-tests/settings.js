@@ -31,8 +31,22 @@ const {launch}=require('./harness.js'); let ok=0,bad=0; const t=(c,m)=>{ require
  await cp.click('#dock [data-nw="recheck"]');
  await cp.click('#dock [data-nw="login"]');
  t(await cp.evaluate(()=>__calls.some(c=>c.cmd==='nova_login'&&c.args.root==='/x/pengguna')),'Codex sign-in uses the current Vantage folder');
- await cp.evaluate(()=>{ __extra.nova_status_by_provider.codex.logged_in=true; });
- await cp.click('#dock [data-nw="recheck"]');
+ await cp.locator('#dock [data-nw="login"]:disabled').waitFor();
+ t(await cp.locator('#dock [data-nw="login"]').isDisabled(),'the sign-in button waits for the running Codex login');
+ await cp.evaluate(()=>{
+   const root='/x/pengguna', provider='codex';
+   __h['nova-login']({payload:{root,provider,line:'Help: https://example.com/help'}});
+ });
+ t(await cp.evaluate(()=>nova.login===null),'unrelated CLI output cannot populate the sign-in link');
+ await cp.evaluate(()=>__h['nova-login']({payload:{root:'/x/pengguna',provider:'codex',line:'https://auth.openai.com/oauth/authorize?state=test'}}));
+ await cp.locator('#dock [data-nw="login-link"]').waitFor();
+ await cp.evaluate(()=>__h['nova-login-done']({payload:{root:'/x/pengguna',success:false}}));
+ await cp.locator('#dock [data-nw="login"]:enabled').waitFor();
+ await cp.click('#dock [data-nw="login"]');
+ await cp.evaluate(()=>{
+   __extra.nova_status_by_provider.codex.logged_in=true;
+   __h['nova-login-done']({payload:{root:'/x/pengguna',success:true}});
+ });
  await cp.locator('#dock .nw-ta[data-id="nova"]').waitFor();
  t(await cp.locator('#dock .nw-log').innerText().then(s=>s.includes('Hai! Ada yang mau dibahas?')),'Codex opens the existing chat history');
  await cp.evaluate(async()=>{

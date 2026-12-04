@@ -50,7 +50,7 @@ work-permit topics, are skipped.
    `%USERPROFILE%\Vantage`) and asks for your full name. The files it needs are built into the app.
 3. In **Nova**, choose **Claude Code** or **Codex CLI**. Vantage installs Claude Code and opens its sign-in page for Claude Pro or Max. For Codex,
    install the [official Codex CLI](https://developers.openai.com/codex/cli/) and use **Sign in with ChatGPT**, or reuse a login
-   already configured in Codex CLI. Change the choice per Vantage folder in **Settings → AI provider**.
+   already configured in Codex CLI. After installing, use **Check again** in Nova. If Vantage still shows the installer on Windows, restart Vantage so it reads the updated PATH. Change the choice per Vantage folder in **Settings → AI provider**.
 
 To let Claude do steps 1 and 2 for you, open **Code** in the Claude app and send
 `Please install Vantage from this link: https://github.com/helm1zf/vantage`. The steps it follows are in [INSTALL.md](INSTALL.md).

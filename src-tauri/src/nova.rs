@@ -91,7 +91,11 @@ pub async fn nova_status(root: String) -> CliStatus {
             return unavailable();
         };
         let command: fn(&Path) -> Command = match provider { Provider::Claude => claude_cmd, Provider::Codex => provider::codex_cmd };
-        let version = command(&bin).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let version = command(&bin).arg("--version").output().ok().filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        if provider == Provider::Codex && version.is_empty() {
+            return unavailable();
+        }
         let (logged_in, method, plan) = match provider {
             Provider::Claude => {
                 let auth: serde_json::Value = command(&bin).args(["auth", "status"]).output().ok()
@@ -143,7 +147,12 @@ pub fn nova_login(app: AppHandle, root: String) -> Result<(), String> {
             }
         });
     }
-    std::thread::spawn(move || { let _ = child.wait(); });
+    std::thread::spawn(move || {
+        let success = child.wait().is_ok_and(|status| status.success());
+        if provider == Provider::Codex {
+            let _ = app.emit_to("main", "nova-login-done", serde_json::json!({ "root": root, "success": success }));
+        }
+    });
     Ok(())
 }
 
