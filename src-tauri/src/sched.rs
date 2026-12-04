@@ -1,7 +1,8 @@
 // The daily Morning Report as a real task of the operating system: a launchd agent on macOS, a Task Scheduler task on Windows.
 // The OS starts this same program with `--run-report <folder>` at the chosen time, even when the Vantage window is closed.
-// That run has no window: it starts Claude Code as Sinta (the same way the chat does), waits for the report, and records
+// That run has no window: it starts the selected provider as Sinta (the same way the chat does), waits for the report, and records
 // the outcome in --usersettings/report_run.json, which the Morning report page shows ("Next", "Last", or why it failed).
+use crate::{nova, provider::{self, Provider}};
 use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,8 +21,10 @@ const TASK: &str = "VantageMorningReport";
 const PROMPT: &str = "Run the Morning Report now with my search settings (--usersettings/search_settings.json), following sop/laporan_pagi.md.";
 const NOTE_TEMPLATE: &str = "You are running unattended: the daily scheduled Morning Report of the Vantage desktop app. Nobody is reading this chat. \
 Do the whole Morning Report (search, check the fit, write the report files) as the SOP says, then stop. If something is missing, write what you could not do into the report instead of asking a question. \
-You have a full shell: run python, install the packages a script needs and chain commands freely. The kit's scripts are in `{SP}` (relative to your working folder). Never use sudo and never delete the user's files.";
-fn note(work: &Path, root: &Path) -> String { NOTE_TEMPLATE.replace("{SP}", &crate::nova::script_dir_hint(work, root)) }
+{SHELL} The kit's scripts are in `{SP}` (relative to your working folder). Never use sudo and never delete the user's files.";
+fn note(work: &Path, root: &Path, provider: Provider) -> String {
+    NOTE_TEMPLATE.replace("{SHELL}", provider.shell_instructions()).replace("{SP}", &nova::script_dir_hint(work, root))
+}
 const ATTEMPTS: u32 = 3;
 const RETRY_WAIT: Duration = Duration::from_secs(10 * 60);
 const RUN_LIMIT: Duration = Duration::from_secs(45 * 60);
@@ -268,23 +271,42 @@ fn notify(text: &str) {
     let _ = text;
 }
 
-// One attempt: Sinta runs the whole report. Returns an error text when Claude Code failed or no report appeared.
+// One attempt: Sinta runs the whole report with the current provider for this folder.
 fn attempt(root: &Path) -> Result<(), String> {
-    let bin = crate::nova::find_claude().ok_or("Claude Code is not installed.")?;
-    let work = crate::nova::work_dir(root);
-    crate::ensure_agents(&work, root);
-    let mut cmd = crate::nova::cli_command(&bin, &work, root, &note(&work, root), "sonnet", &[]);
-    cmd.args(["--agent", "sinta", "--max-budget-usd", "8.00"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    if let Some(mut si) = child.stdin.take() { use std::io::Write; let _ = si.write_all(PROMPT.as_bytes()); }
-    let out = child.stdout.take().ok_or("No output from Claude Code.")?;
-    let mut err = child.stderr.take().ok_or("No output from Claude Code.")?;
+    let provider = Provider::for_folder(&root.to_string_lossy());
+    let bin = provider.find()?;
+    let (mut cmd, prompt) = match provider {
+        Provider::Claude => {
+            let work = nova::work_dir(root);
+            crate::ensure_agents(&work, root);
+            let mut cmd = nova::cli_command(&bin, &work, root, &note(&work, root, provider), "sonnet", &[]);
+            cmd.args(["--agent", "sinta", "--max-budget-usd", "8.00"]);
+            (cmd, PROMPT.to_string())
+        }
+        Provider::Codex => (
+            provider::codex_run(&bin, root, "", &[]),
+            provider::codex_prompt(&note(root, root, provider), "sinta", PROMPT),
+        ),
+    };
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let stdin = child.stdin.take();
+    let out = child.stdout.take().ok_or_else(|| format!("No output from {}.", provider.name()))?;
+    let mut err = child.stderr.take().ok_or_else(|| format!("No output from {}.", provider.name()))?;
+    std::thread::spawn(move || {
+        use std::io::Write;
+        if let Some(mut stdin) = stdin { let _ = stdin.write_all(prompt.as_bytes()); }
+    });
     let errs = std::thread::spawn(move || { let mut s = String::new(); let _ = std::io::Read::read_to_string(&mut err, &mut s); s });
     let reader = std::thread::spawn(move || {
         let mut last = String::new();
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                if v["type"] == "result" && v["is_error"] == true { last = v["result"].as_str().unwrap_or("").to_string(); }
+                let message = match provider {
+                    Provider::Claude if v["type"] == "result" && v["is_error"] == true => v["result"].as_str(),
+                    Provider::Codex if v["type"] == "turn.failed" => v["error"]["message"].as_str(),
+                    _ => None,
+                };
+                if let Some(message) = message { last = message.to_string(); }
             }
         }
         last
@@ -293,7 +315,7 @@ fn attempt(root: &Path) -> Result<(), String> {
     let code = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s.code(),
-            Ok(None) if t0.elapsed() > RUN_LIMIT => { let _ = child.kill(); let _ = child.wait(); return Err("The search took longer than 45 minutes and was stopped.".into()); }
+            Ok(None) if t0.elapsed() > RUN_LIMIT => { let _ = provider.stop(&mut child); let _ = child.wait(); return Err("The search took longer than 45 minutes and was stopped.".into()); }
             Ok(None) => std::thread::sleep(Duration::from_secs(3)),
             Err(e) => return Err(e.to_string()),
         }
@@ -302,11 +324,11 @@ fn attempt(root: &Path) -> Result<(), String> {
     let stderr = errs.join().unwrap_or_default();
     if report_exists_on(root, Local::now().date_naive()) { return Ok(()); }
     let text = if !said.trim().is_empty() { said } else { stderr };
-    Err(friendly_error(&text, code))
+    Err(friendly_error(&text, code, provider))
 }
-pub fn friendly_error(text: &str, code: Option<i32>) -> String {
+fn friendly_error(text: &str, code: Option<i32>, provider: Provider) -> String {
     let l = text.to_lowercase();
-    if l.contains("not logged in") || l.contains("/login") || l.contains("authentication") || l.contains("invalid api key") { return "Claude Code is not logged in.".into(); }
+    if l.contains("not logged in") || l.contains("/login") || l.contains("authentication") || l.contains("invalid api key") { return format!("{} is not logged in.", provider.name()); }
     if l.contains("budget") { return "The search stopped at its cost limit.".into(); }
     if l.contains("network") || l.contains("enotfound") || l.contains("fetch failed") || l.contains("offline") { return "No internet connection.".into(); }
     let t: String = text.trim().chars().take(160).collect();
@@ -489,11 +511,11 @@ mod tests {
     }
     #[test]
     fn failures_get_a_plain_reason() {
-        assert_eq!(friendly_error("Not logged in · Please run /login", Some(1)), "Claude Code is not logged in.");
-        assert_eq!(friendly_error("Reached the maximum budget", Some(1)), "The search stopped at its cost limit.");
-        assert_eq!(friendly_error("fetch failed ENOTFOUND", Some(1)), "No internet connection.");
-        assert!(friendly_error("", Some(2)).contains("exit code 2"));
-        assert!(friendly_error(&"x".repeat(500), None).len() <= 160);
+        assert_eq!(friendly_error("Not logged in · Please run /login", Some(1), Provider::Claude), "Claude Code is not logged in.");
+        assert_eq!(friendly_error("Reached the maximum budget", Some(1), Provider::Claude), "The search stopped at its cost limit.");
+        assert_eq!(friendly_error("fetch failed ENOTFOUND", Some(1), Provider::Claude), "No internet connection.");
+        assert!(friendly_error("", Some(2), Provider::Claude).contains("exit code 2"));
+        assert!(friendly_error(&"x".repeat(500), None, Provider::Claude).len() <= 160);
     }
     #[test]
     fn the_scheduled_request_is_the_one_of_the_find_jobs_button() {
@@ -518,7 +540,7 @@ mod tests {
     }
     #[test]
     fn the_unattended_note_names_the_script_folder_and_the_two_limits() {
-        let n = note(Path::new("/x/pkg"), Path::new("/x/pkg/Helmi 1"));
+        let n = note(Path::new("/x/pkg"), Path::new("/x/pkg/Helmi 1"), Provider::Claude);
         assert!(n.contains("full shell") && n.contains("Never use sudo") && n.contains("`./Helmi 1/--settings/scripts/`"), "{n}");
     }
 }

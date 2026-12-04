@@ -22,7 +22,7 @@
 
 ---
 
-Vantage adalah aplikasi desktop untuk mencari kerja, dengan tim asisten bawaan yang berjalan di akun Claude milikmu sendiri.
+Vantage adalah aplikasi desktop untuk mencari kerja, dengan tim asisten bawaan yang memakai akunmu sendiri lewat Claude Code atau Codex CLI.
 Mereka mencari lowongan, menilai seberapa cocok tiap lowongan denganmu, menulis CV dan surat lamaran yang disesuaikan, dan
 menyiapkanmu untuk interview. Aplikasi menampilkan hasilnya di satu layar dan menyimpan semuanya di folder di komputermu.
 
@@ -47,8 +47,9 @@ posisi working student, magang, dan entry-level di Jerman; bagian yang tidak ber
    (Mac Apple Silicon), `Vantage_<versi>_x64.dmg` (Mac Intel) atau `Vantage_<versi>_x64-setup.exe` (Windows).
 2. Pasang dan buka. Saat pertama dibuka, aplikasi menawarkan **Set up a new Vantage folder** (`~/Documents/Vantage`, di Windows
    `%USERPROFILE%\Vantage`) dan menanyakan nama lengkapmu. File yang dibutuhkan sudah ada di dalam aplikasi.
-3. Chat **Nova** menunjukkan cara menghubungkan Claude Code (aplikasi memasangnya dan membuka halaman masuk). Dibutuhkan akun
-   Claude Pro atau Max.
+3. Di chat **Nova**, pilih **Claude Code** atau **Codex CLI**. Vantage memasang Claude Code dan membuka halaman masuk untuk Claude Pro atau Max.
+   Untuk Codex, pasang [Codex CLI resmi](https://developers.openai.com/codex/cli/) lalu pilih **Masuk dengan ChatGPT**,
+   atau pakai sesi masuk Codex CLI yang sudah ada. Setelah instalasi, pilih **Cek lagi** di Nova. Kalau Vantage di Windows masih menampilkan tombol instalasi, buka ulang Vantage agar aplikasi membaca PATH yang baru. Ubah pilihan per folder Vantage lewat **Setelan → Penyedia AI**.
 
 Supaya Claude yang mengerjakan langkah 1 dan 2, buka **Code** di aplikasi Claude dan kirim
 `Please install Vantage from this link: https://github.com/helm1zf/vantage`. Langkah yang diikutinya ada di [INSTALL.md](INSTALL.md).
@@ -73,7 +74,7 @@ Membangun dari sumber (lihat [Pengembangan](#pengembangan)) terbuka di macOS tan
 
 ## Cara kerja
 
-Asisten berjalan di Claude Code milikmu. Tombol di aplikasi memulai agen yang memegang tugasnya; di grup Applications kamu bisa
+Asisten dan Laporan Pagi terjadwal berjalan dengan penyedia yang dipilih untuk folder Vantage kamu. Tombol di aplikasi memulai agen yang memegang tugasnya; di grup Applications kamu bisa
 menyapa anggota langsung (`@Sinta`). Di chat Nova, Nova menjawab pertanyaan dan menyerahkan tugas ke agen pemiliknya.
 
 <p align="center">
@@ -92,6 +93,10 @@ menyapa anggota langsung (`@Sinta`). Di chat Nova, Nova menjawab pertanyaan dan 
 Dokumen ditulis dari bukti di basis faktamu sendiri, bukan dari templat umum. Yang kamu catat di aplikasi (kontak, skor latihan,
 tujuan) disalin ke file teks baca-saja (`ui_context.md`) supaya agen tahu tanpa perlu diberi tahu.
 
+Kedua penyedia memakai berkas, prosedur, dan riwayat chat Vantage yang sama. Masing-masing punya sesi CLI sendiri. Codex
+memakai model dari konfigurasinya dan menampilkan jumlah token. Claude Code melaporkan pemakaian sendiri dan mendukung
+batas biaya per balasan.
+
 ## Pembaruan
 
 Ada satu tombol update, di kanan atas. Tombol itu menyala bila aplikasi atau file Vantage di foldermu punya versi baru, dan
@@ -102,8 +107,10 @@ Materi, lamaran, dan laporanmu tidak pernah ditimpa. *What's new* menampilkan pe
 
 - Semua data tetap di folder Vantage di komputermu.
 - Aplikasi sendiri menulis pengaturanmu, salinan Inbox, dan perubahan tracker (memindah, menambah, atau menghapus lamaran) serta membuat ekspor; setiap perubahan tracker dicatat di `app_changes.log`.
-- Agen bekerja di folder Vantage kamu dan berjalan di Claude Code milikmu dengan shell penuh: mereka bisa menjalankan Python, memasang paket yang dibutuhkan skrip, dan membaca file di tempat lain di komputermu kalau kamu menunjuknya. Mereka tidak meminta persetujuan per perintah. `sudo` ditolak, dan mereka diminta bertanya dulu sebelum menghapus apa pun yang kamu buat. Ini pilihan yang disengaja: versi sebelumnya hampir tidak mengizinkan apa-apa dan agen terus menolak pekerjaan biasa. Kalau kamu lebih suka memeriksa tiap perintah, pakai Claude Code langsung di folder itu, bukan lewat aplikasi.
-- Tidak ada yang dikirim ke mana pun selain permintaanmu ke Claude, halaman web yang dibuka agen untuk pencarian, dan pengecekan pembaruan di GitHub.
+- Claude Code memakai akses shell untuk menjalankan Python dan membaca berkas yang kamu tunjuk. Codex CLI memakai sandbox
+  dengan izin tulis di folder kerja dan akses jaringan untuk pencarian lowongan. Keduanya mengelola kredensial lewat CLI masing-masing.
+- Penyedia yang kamu pilih menerima pesan dan isi berkas yang dipakai asisten untuk menjawab. Pencarian lowongan bisa menghubungi
+  situs eksternal, dan aplikasi mengecek pembaruan lewat GitHub.
 
 ## Pengembangan
 

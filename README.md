@@ -22,7 +22,7 @@
 
 ---
 
-Vantage is a desktop app for a job search, with a built-in team of assistants that run on your own Claude account. They find
+Vantage is a desktop app for a job search, with a built-in team of assistants that use your own account through Claude Code or Codex CLI. They find
 job ads, score how well each one fits you, write a tailored CV and cover letter, and prepare you for the interview. The app
 shows the result on one screen and keeps everything in a folder on your computer.
 
@@ -48,8 +48,9 @@ work-permit topics, are skipped.
    (Mac with Apple Silicon), `Vantage_<version>_x64.dmg` (Intel Mac) or `Vantage_<version>_x64-setup.exe` (Windows).
 2. Install and open it. On first start the app offers **Set up a new Vantage folder** (`~/Documents/Vantage`, on Windows
    `%USERPROFILE%\Vantage`) and asks for your full name. The files it needs are built into the app.
-3. The **Nova** chat shows how to connect Claude Code (the app installs it and opens the sign-in page). A Claude Pro or Max
-   account is required.
+3. In **Nova**, choose **Claude Code** or **Codex CLI**. Vantage installs Claude Code and opens its sign-in page for Claude Pro or Max. For Codex,
+   install the [official Codex CLI](https://developers.openai.com/codex/cli/) and use **Sign in with ChatGPT**, or reuse a login
+   already configured in Codex CLI. After installing, use **Check again** in Nova. If Vantage still shows the installer on Windows, restart Vantage so it reads the updated PATH. Change the choice per Vantage folder in **Settings → AI provider**.
 
 To let Claude do steps 1 and 2 for you, open **Code** in the Claude app and send
 `Please install Vantage from this link: https://github.com/helm1zf/vantage`. The steps it follows are in [INSTALL.md](INSTALL.md).
@@ -74,7 +75,7 @@ Building from source (see [Development](#development)) opens on macOS without a 
 
 ## How it works
 
-The assistants run on your own Claude Code. Buttons in the app start the agent that owns the task; in the Applications group
+The assistants and scheduled Morning Report run with the provider selected for your Vantage folder. Buttons in the app start the agent that owns the task; in the Applications group
 you can address a member directly (`@Sinta`). In the Nova chat, Nova answers questions and hands a task to the agent that owns it.
 
 <p align="center">
@@ -93,6 +94,9 @@ you can address a member directly (`@Sinta`). In the Nova chat, Nova answers que
 Documents are written from evidence in your own fact base, not from generic templates. Anything you note in the app (contacts,
 practice scores, goals) is mirrored to a read-only text file (`ui_context.md`) so the agents know it without being told.
 
+Both providers use the same Vantage files, procedures and chat history. Each provider has its own CLI sessions. Codex uses
+its configured model and shows token counts. Claude Code reports its own usage and supports per-reply dollar limits.
+
 ## Updates
 
 There is one update button, at the top right. It lights up when the app or the Vantage files in your folder have a new version
@@ -103,8 +107,10 @@ Your materials, applications and reports are never overwritten. *What's new* lis
 
 - All data stays in your Vantage folder on your computer.
 - The app itself writes your settings, Inbox copies and tracker changes (moving, adding or removing an application) and creates exports; every change it makes to the tracker is logged in `app_changes.log`.
-- The agents work in your Vantage folder and run on your own Claude Code with a full shell: they can run Python, install the packages a script needs and read a file elsewhere on your computer when you point to it. They do not ask for approval per command. `sudo` is refused, and they are told to ask before deleting anything you made. This is a deliberate trade: earlier versions allowed almost nothing and the agents kept refusing ordinary work. If you would rather review each command, use Claude Code directly in the folder instead of the app.
-- Nothing is sent anywhere except your requests to Claude, the web pages the agents open for a search, and update checks on GitHub.
+- Claude Code runs with shell access to do work such as running Python and reading files you point to. Codex CLI runs with
+  workspace-write sandboxing and network access for job searches. Both use the credentials managed by their own CLI.
+- Your selected provider receives your prompts and any file contents the assistant uses to answer them. Job searches can contact
+  external sites, and the app checks GitHub for updates.
 
 ## Development
 

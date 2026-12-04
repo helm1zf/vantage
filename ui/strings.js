@@ -93,6 +93,7 @@ const TR = {
   "Installing…": {de:"Wird installiert…", id:"Memasang…"},
   "Sign in to Claude": {de:"Bei Claude anmelden", id:"Masuk ke Claude"},
   "Sign in with your Claude account (Pro or Max) on Claude's own page. Vantage never sees your password or your account.": {de:"Melde dich auf der Seite von Claude mit deinem Claude-Konto (Pro oder Max) an. Vantage sieht weder dein Passwort noch dein Konto.", id:"Masuk dengan akun Claude kamu (Pro atau Max) di halaman resmi Claude. Vantage tidak pernah melihat password atau akun kamu."},
+  "AI provider": {de:"KI-Anbieter", id:"Penyedia AI"},
   "I signed in": {de:"Ich bin angemeldet", id:"Aku sudah masuk"},
   "Send": {de:"Senden", id:"Kirim"},
   "Stop": {de:"Stopp", id:"Berhenti"},

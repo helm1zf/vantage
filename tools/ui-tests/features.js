@@ -61,6 +61,7 @@ exports.TABS = {
   settings: {title:'Settings', features:{
     sweep:     {what:'Every button on the tab does something (nothing is a fake button)', checks:[T('deadbtn.js',/settings\.sweep/)], controls:[]},
     choices:   {what:'Theme, language, reminders, tutorial: dropdowns on one page', checks:[T('settings.js',/.*/),T('integration.js',/dark theme|theme saved|back to automatic/)], controls:['#stMorning']},
+    provider:  {what:'Choose Claude Code or Codex CLI, sign in, and keep sessions separate', checks:[T('settings.js',/provider|Codex/)], controls:['#stProviderOpen','[data-provider]']},
     backup:    {what:'Backup reminder: a quiet line under Export account and a mark on the gear, with "Do not remind me"', checks:[T('integration.js',/reminder/i),T('controls.js',/settings\.backup/)], controls:['#bkOff']},
   }},
   nova: {title:'Chats (Nova and agents)', features:{

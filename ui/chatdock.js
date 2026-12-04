@@ -12,7 +12,7 @@ const dockUnread = () => novaAll().filter(c => novaSt(c.id).unread).length;
 // True when this chat is open on screen right now (so an arriving answer is not "unread").
 const dockSeen = (id) => !!document.querySelector(`.nwin[data-nwin="${id}"]:not(.min)`);
 
-function dockReady(){ return !!(nova.cli && nova.cli.installed && nova.cli.logged_in); }
+function dockReady(){ return novaReady(); }
 
 function dockWinHtml(id, mode){
   const c = novaChat(id), s = novaSt(id), emb = mode === "embed", mn = !emb && dock.min[id];
@@ -81,7 +81,7 @@ function dockRender(focusId){
   const keep = dockKeep();
   // Chats must be loaded before they are drawn.
   if (novaAll().some(c => !novaSt(c.id).msgs)){ novaLoad().then(() => dockRender(focusId)); return; }
-  if (!nova.cli && !nova.checking) novaCheck();
+  if (!novaConnection() && !nova.checking) novaCheck();
   if (show){
     const wins = dock.wins.filter(id => novaAll().some(c => c.id === id)).slice(-dockMax());
     wins.forEach(id => { if (!dock.min[id]) novaSt(id).unread = false; });
@@ -240,6 +240,9 @@ document.addEventListener("click", (e) => {
   if (k === "full") return dockFull(id);
   if (k === "back") return dockBack();
   if (k === "new") return dockNew();
+  if (k === "provider") return novaSelectProvider(b.dataset.provider);
+  if (k === "codex-docs") return invoke("open_url", {url:NOVA_CODEX_DOCS}).catch(err => toast(String(err)));
+  if (k === "login-link") return invoke("open_url", {url:b.dataset.url}).catch(err => toast(String(err)));
   if (k === "install") return novaInstall();
   if (k === "login") return novaLogin();
   if (k === "recheck"){ nova.cli = null; return novaRefresh(); }

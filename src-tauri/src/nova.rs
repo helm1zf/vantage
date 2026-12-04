@@ -1,6 +1,5 @@
-// Nova chat (prototype): the Nova tab talks to the user's own, unmodified Claude Code, installed with
-// Anthropic's official installer and signed in through Claude Code's own login. Vantage never sees or stores
-// the account: it only starts `claude -p` in the Vantage folder and shows its streamed reply.
+// Nova launches the selected provider in the Vantage folder and shows its streamed reply.
+// Credentials are managed by the provider CLI.
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -11,20 +10,20 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
-use crate::quiet;
+use crate::{provider::{self, Provider}, quiet};
 
 // Where the chat is kept, inside the user's folder (so it moves with the folder, like the rest of Nova's memory).
 const CHAT_DIR: &str = "01_user_documents/--usersettings/nova_chat";
 
 // Running replies, one per thread, so Stop can end them.
-static RUNS: Mutex<Option<HashMap<String, Child>>> = Mutex::new(None);
+static RUNS: Mutex<Option<HashMap<String, (Provider, Child)>>> = Mutex::new(None);
 
-fn home() -> PathBuf {
+pub(crate) fn home() -> PathBuf {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from).unwrap_or_default()
 }
 
 // Apps started from Finder get a short PATH; add the places Claude Code, Homebrew and Python live.
-fn path_env() -> String {
+pub(crate) fn path_env() -> String {
     let h = home();
     let mut v: Vec<String> = Vec::new();
     if !cfg!(windows) {
@@ -81,23 +80,36 @@ fn claude_cmd(bin: &Path) -> Command {
 }
 
 #[derive(Serialize)]
-pub struct CliStatus { installed: bool, version: String, logged_in: bool, method: String, plan: String }
+pub struct CliStatus { provider: Provider, installed: bool, version: String, logged_in: bool, method: String, plan: String }
 
 #[tauri::command]
-pub async fn nova_status() -> CliStatus {
-    tauri::async_runtime::spawn_blocking(|| {
-        let Some(bin) = find_claude() else { return CliStatus { installed: false, version: String::new(), logged_in: false, method: String::new(), plan: String::new() } };
-        let version = claude_cmd(&bin).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        let auth: serde_json::Value = claude_cmd(&bin).args(["auth", "status"]).output().ok()
-            .and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
-        CliStatus {
-            installed: true,
-            version,
-            logged_in: auth["loggedIn"].as_bool().unwrap_or(false),
-            method: auth["authMethod"].as_str().unwrap_or("").to_string(),
-            plan: auth["subscriptionType"].as_str().unwrap_or("").to_string(),
+pub async fn nova_status(root: String) -> CliStatus {
+    let provider = Provider::for_folder(&root);
+    let unavailable = move || CliStatus { provider, installed: false, version: String::new(), logged_in: false, method: String::new(), plan: String::new() };
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(bin) = provider.find() else {
+            return unavailable();
+        };
+        let command: fn(&Path) -> Command = match provider { Provider::Claude => claude_cmd, Provider::Codex => provider::codex_cmd };
+        let version = command(&bin).arg("--version").output().ok().filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        if provider == Provider::Codex && version.is_empty() {
+            return unavailable();
         }
-    }).await.unwrap_or(CliStatus { installed: false, version: String::new(), logged_in: false, method: String::new(), plan: String::new() })
+        let (logged_in, method, plan) = match provider {
+            Provider::Claude => {
+                let auth: serde_json::Value = command(&bin).args(["auth", "status"]).output().ok()
+                    .and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
+                (auth["loggedIn"].as_bool().unwrap_or(false), auth["authMethod"].as_str().unwrap_or("").to_string(), auth["subscriptionType"].as_str().unwrap_or("").to_string())
+            }
+            Provider::Codex => {
+                let (logged_in, method) = command(&bin).args(["login", "status"]).output().ok()
+                    .as_ref().map(provider::codex_auth_status).unwrap_or_default();
+                (logged_in, method.to_string(), String::new())
+            }
+        };
+        CliStatus { provider, installed: true, version, logged_in, method, plan }
+    }).await.unwrap_or_else(|_| unavailable())
 }
 
 // Anthropic's official installer, exactly as published in the Claude Code docs.
@@ -114,23 +126,33 @@ pub async fn nova_install() -> Result<String, String> {
     }).await.map_err(|e| e.to_string())?
 }
 
-// Claude Code's own sign-in (it opens the Claude login page in the browser). Its messages are forwarded as
-// "nova-login" events so the page can show a link if the browser does not open by itself.
+// The provider CLI owns sign-in. Forward its output so the page can show the browser link.
 #[tauri::command]
-pub fn nova_login(app: AppHandle) -> Result<(), String> {
-    let bin = find_claude().ok_or("Claude Code is not installed yet.")?;
-    let mut child = claude_cmd(&bin).args(["auth", "login", "--claudeai"])
+pub fn nova_login(app: AppHandle, root: String) -> Result<(), String> {
+    let provider = Provider::for_folder(&root);
+    let bin = provider.find()?;
+    let mut cmd = match provider {
+        Provider::Claude => { let mut cmd = claude_cmd(&bin); cmd.args(["auth", "login", "--claudeai"]); cmd }
+        Provider::Codex => { let mut cmd = provider::codex_cmd(&bin); cmd.arg("login"); cmd }
+    };
+    let mut child = cmd
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| e.to_string())?;
     for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
         let app = app.clone();
+        let root = root.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                let _ = app.emit_to("main", "nova-login", line);
+                let _ = app.emit_to("main", "nova-login", serde_json::json!({"provider": provider, "root": root, "line": line}));
             }
         });
     }
-    std::thread::spawn(move || { let _ = child.wait(); });
+    std::thread::spawn(move || {
+        let success = child.wait().is_ok_and(|status| status.success());
+        if provider == Provider::Codex {
+            let _ = app.emit_to("main", "nova-login-done", serde_json::json!({ "root": root, "success": success }));
+        }
+    });
     Ok(())
 }
 
@@ -214,8 +236,12 @@ const TOOLS: &[&str] = &["Read", "Write", "Edit", "Glob", "Grep", "Task", "Bash"
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // the page passes each setting separately
-pub fn nova_send(app: AppHandle, root: String, thread: String, session: String, context: String, text: String, agent: String, model: String, preload: bool, effort: String, budget: f64, extra_allowed: Vec<String>) -> Result<(), String> {
-    let bin = find_claude().ok_or("Claude Code is not installed yet.")?;
+pub fn nova_send(app: AppHandle, root: String, thread: String, session: String, context: String, text: String, agent: String, model: String, preload: bool, effort: String, budget: f64, extra_allowed: Vec<String>, ai_provider: String, attachments: Vec<String>) -> Result<(), String> {
+    let provider = Provider::for_folder(&root);
+    if matches!(provider, Provider::Codex) != (ai_provider == "codex") {
+        return Err("The AI provider changed. Please send your message again.".into());
+    }
+    let bin = provider.find()?;
     if !chat_ok(&thread) || !(agent.is_empty() || chat_ok(&agent)) || !chat_ok(&model) { return Err("Unknown chat.".into()); }
     let root = PathBuf::from(root);
     if !root.is_dir() { return Err("The Vantage folder was not found.".into()); }
@@ -223,15 +249,17 @@ pub fn nova_send(app: AppHandle, root: String, thread: String, session: String, 
     let runs = guard.get_or_insert_with(HashMap::new);
     if runs.contains_key(&thread) { return Err("Still answering in this chat.".into()); }
     let user = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let sp = script_dir_hint(&work_dir(&root), &root);
+    let work = match provider { Provider::Claude => work_dir(&root), Provider::Codex => root.clone() };
+    let sp = script_dir_hint(&work, &root);
+    let chat_dir = if work == root { CHAT_DIR.to_string() } else { format!("{user}/{CHAT_DIR}") };
+    let shell = provider.shell_instructions();
     let mut note = format!(
-        "You are talking to the user in a chat inside the Vantage desktop app (not claude.ai). The app has four chats in a corner dock, like a messenger, plus the user's own chats with Nova: \
+        "You are talking to the user in a chat inside the Vantage desktop app. The app has four chats in a corner dock, like a messenger, plus the user's own chats with Nova: \
 Nova (manager / assistant), Raka (profile), the Lamaran group (job search and applications) and Laras (interview practice). The user's \
-personal Vantage folder is \"{user}\". This chat is saved day by day in {user}/{CHAT_DIR}/{thread}/YYYY-MM-DD.jsonl; read older days there \
+personal Vantage folder is \"{user}\". This chat is saved day by day in {chat_dir}/{thread}/YYYY-MM-DD.jsonl; read older days there \
 when the user refers to something you do not see. Keep status.md up to date as the SOPs say, because later sessions rely on it. Keep chat \
-replies short (two or three sentences, six at most when it matters): results are files, so name the file instead of repeating its content. You have a full shell: run python, install the packages a script needs, convert files and chain commands freely. The kit's scripts are in `{sp}` (relative to your working folder); \
-use one when it fits and write your own helper when none does. You may read files anywhere on this computer when the user points to them. Do the work instead of explaining why it cannot be done. \
-Two limits only: ask before deleting something the user made, and never use sudo. The user's facts live in ONE file, 01_user_documents/raw_facts_about_you.md: \
+replies short (two or three sentences, six at most when it matters): results are files, so name the file instead of repeating its content. {shell} The kit's scripts are in `{sp}` (relative to your working folder); \
+use one when it fits and write your own helper when none does. Ask before deleting something the user made and never use sudo. The user's facts live in ONE file, 01_user_documents/raw_facts_about_you.md: \
 when asked to check or change raw facts, open and edit that file, not the about-item files or the project folders in materials/."
     );
     if !context.trim().is_empty() {
@@ -250,45 +278,72 @@ when asked to check or change raw facts, open and edit that file, not the about-
     }
     // Files that are only an iCloud placeholder make the agent's first Read time out: fetch them first (bounded, so a chat never hangs).
     keep_core_files_local(&root, std::time::Duration::from_secs(8));
-    let work = work_dir(&root);
-    crate::ensure_agents(&work, &root);
-    let mut cmd = cli_command(&bin, &work, &root, &note, &model, &extra_allowed);
-    if !agent.is_empty() {
-        cmd.args(["--agent", &agent]);
-    }
-    // How hard the model thinks (thinking is billed as output): low for plain conversation, default for real work.
-    if chat_ok(&effort) {
-        cmd.args(["--effort", &effort]);
-    }
-    // Emergency brake: a reply that would cost more than this stops instead of draining the user's plan.
-    if budget > 0.0 {
-        cmd.args(["--max-budget-usd", &format!("{budget:.2}")]);
-    }
-    if !session.is_empty() {
-        cmd.args(["--resume", &session]);
-    }
-    // The message goes in on stdin, so nothing the user types can be read as a command-line option.
+    let (mut cmd, prompt) = match provider {
+        Provider::Claude => {
+            crate::ensure_agents(&work, &root);
+            let mut cmd = cli_command(&bin, &work, &root, &note, &model, &extra_allowed);
+            if !agent.is_empty() { cmd.args(["--agent", &agent]); }
+            if chat_ok(&effort) { cmd.args(["--effort", &effort]); }
+            if budget > 0.0 { cmd.args(["--max-budget-usd", &format!("{budget:.2}")]); }
+            if !session.is_empty() { cmd.args(["--resume", &session]); }
+            (cmd, text)
+        }
+        Provider::Codex => {
+            if !agent.is_empty() && !["raka", "sinta", "arga", "bayu", "tari", "laras"].contains(&agent.as_str()) {
+                return Err("Unknown Vantage role.".into());
+            }
+            if !session.is_empty() && !valid_session_id(&session) {
+                return Err("Invalid Codex session ID.".into());
+            }
+            let images = codex_images(&root, &attachments);
+            (provider::codex_run(&bin, &root, &session, &images), provider::codex_prompt(&note, &agent, &text))
+        }
+    };
+    // Write concurrently with reading events so a long prompt cannot block the UI or fill the child's output pipe.
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
+    let stdin = child.stdin.take();
+    let out = child.stdout.take().ok_or_else(|| format!("No output from {}.", provider.name()))?;
+    let mut err = child.stderr.take().ok_or_else(|| format!("No output from {}.", provider.name()))?;
+    std::thread::spawn(move || {
         use std::io::Write;
-        stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    }
-    let out = child.stdout.take().ok_or("No output from Claude Code.")?;
-    let mut err = child.stderr.take().ok_or("No output from Claude Code.")?;
-    runs.insert(thread.clone(), child);
+        if let Some(mut stdin) = stdin { let _ = stdin.write_all(prompt.as_bytes()); }
+    });
+    runs.insert(thread.clone(), (provider, child));
     std::thread::spawn(move || {
         let errs = std::thread::spawn(move || { let mut s = String::new(); let _ = err.read_to_string(&mut s); s });
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Ok(ev) = serde_json::from_str::<serde_json::Value>(&line) {
-                let _ = app.emit_to("main", "nova-event", serde_json::json!({"thread": thread, "ev": ev}));
+                let ev = match provider { Provider::Claude => Some(ev), Provider::Codex => provider::codex_event(&ev) };
+                if let Some(ev) = ev {
+                    let _ = app.emit_to("main", "nova-event", serde_json::json!({"thread": thread, "ev": ev}));
+                }
             }
         }
         let child = RUNS.lock().unwrap().as_mut().and_then(|m| m.remove(&thread));
-        let code = child.and_then(|mut c| c.wait().ok()).and_then(|s| s.code());
+        let code = child.and_then(|(_, mut c)| c.wait().ok()).and_then(|s| s.code());
         let stderr = errs.join().unwrap_or_default();
         let _ = app.emit_to("main", "nova-done", serde_json::json!({"thread": thread, "code": code, "stderr": stderr.trim()}));
     });
     Ok(())
+}
+
+fn valid_session_id(session: &str) -> bool {
+    session.len() == 36 && session.bytes().enumerate().all(|(i, b)| {
+        if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() }
+    })
+}
+
+fn codex_images(root: &Path, attachments: &[String]) -> Vec<PathBuf> {
+    let Ok(root) = root.canonicalize() else { return Vec::new() };
+    let inbox = root.join("--- I N B O X ---");
+    attachments.iter().filter_map(|name| {
+        let path = Path::new(name);
+        if path.file_name() != Some(path.as_os_str()) { return None; }
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") { return None; }
+        let file = inbox.join(path).canonicalize().ok()?;
+        (file.starts_with(&inbox) && file.is_file()).then_some(file)
+    }).collect()
 }
 
 // The files every agent session reads first. With iCloud Drive "Optimise Mac Storage" a file can be only a placeholder (macOS "dataless"); reading it blocks
@@ -331,8 +386,8 @@ pub fn nova_busy(thread: String) -> bool {
 
 #[tauri::command]
 pub fn nova_stop(thread: String) -> Result<(), String> {
-    if let Some(c) = RUNS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&thread)) {
-        c.kill().map_err(|e| e.to_string())?;
+    if let Some((provider, child)) = RUNS.lock().unwrap().as_mut().and_then(|m| m.get_mut(&thread)) {
+        provider.stop(child).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
