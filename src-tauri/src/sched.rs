@@ -729,7 +729,9 @@ mod tests {
         fs::write(&report, wrong.to_string()).unwrap();
         assert!(!report_exists_on(&root, day), "a text score instead of a number is not finished");
         // the kit's valid sample is accepted, and other days are not
-        fs::write(&report, kit_sample_report(&root)).unwrap();
+        // (the kit validator also wants the report's own date to be a past date that equals its folder name)
+        let sample_on = |date: &str| { let mut v = serde_json::from_str::<serde_json::Value>(&kit_sample_report(&root)).unwrap(); v["tanggal"] = date.into(); v.to_string() };
+        fs::write(&report, sample_on("2026-11-09")).unwrap();
         assert!(report_exists_on(&root, day), "a report the kit validator accepts is finished");
         assert!(!report_exists_on(&root, NaiveDate::from_ymd_opt(2026, 11, 10).unwrap()));
     }
