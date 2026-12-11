@@ -652,6 +652,11 @@ mod tests {
         fs::create_dir_all(&p).unwrap();
         p
     }
+    // Another test may be starting a process at this very moment: for the short time between its fork and exec it still shares our lock file, so a lock we just released can look held for a few milliseconds. Wait for that instead of asserting on one instant.
+    fn wait_free(root: &Path) {
+        let t0 = Instant::now();
+        while lock_busy(root).unwrap_or(false) && t0.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(5)); }
+    }
     fn dt(s: &str) -> NaiveDateTime { NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap() }
 
     // A launchd stand-in: `accepts` decides whether bootstrap succeeds; nothing real is started.
@@ -1006,8 +1011,14 @@ mod tests {
         assert!(status_with(&r, None, false).running, "the page sees a running run");
         assert_eq!(run_now_in(&r, never), SchedRunReply { started: false, reason: "Another run is going on.".into(), can_retry: true });
         drop(held);
-        assert!(!status_with(&r, None, false).running);
-        assert_eq!(run_now_in(&r, &|_| Ok(())), SchedRunReply { started: true, reason: String::new(), can_retry: false });
+        // Same fork/exec blink as in `wait_free`: ask again until the answer is no longer "busy" (a real, lasting lock would never clear).
+        let t0 = Instant::now();
+        let mut idle = status_with(&r, None, false);
+        while idle.running && t0.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(5)); idle = status_with(&r, None, false); }
+        assert!(!idle.running);
+        let mut go = run_now_in(&r, &|_| Ok(()));
+        while !go.started && go.reason == "Another run is going on." && t0.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(5)); go = run_now_in(&r, &|_| Ok(())); }
+        assert_eq!(go, SchedRunReply { started: true, reason: String::new(), can_retry: false });
         let bad = run_now_in(&r, &|_| Err("The run could not be started on this computer.".into()));
         assert!(!bad.started && bad.can_retry && !bad.reason.is_empty());
     }
@@ -1029,6 +1040,7 @@ mod tests {
         let st = read_state(&root);
         assert!(st.ok && st.error.is_empty() && st.end >= st.start, "the loser must not touch the state: {st:?}");
         // The lock is free again once the result is saved, and a later run works.
+        wait_free(&root);
         assert_eq!(run_scheduled_with(&root, None, &|_| (Err("later".into()), vec![])), 1);
         assert_eq!(read_state(&root).error, "later");
     }
@@ -1039,9 +1051,12 @@ mod tests {
         // While the runner works, the lock is held; the state of that run is already written when the lock is free again.
         let r = run_scheduled_with(&root, None, &|root| { assert!(lock_busy(root).unwrap(), "held during the run"); (Ok(()), vec![]) });
         assert_eq!(r, 0);
-        assert!(!lock_busy(&root).unwrap() && read_state(&root).ok, "released only after the state is saved");
+        assert!(read_state(&root).ok, "the state is saved by the time the run returns");
+        wait_free(&root);
+        assert!(!lock_busy(&root).unwrap(), "released after the state is saved");
         // A panicking run still releases the lock (a crash or kill is released by the OS).
         let _ = std::panic::catch_unwind(|| run_scheduled_with(&root, None, &|_| panic!("boom")));
+        wait_free(&root);
         assert!(!lock_busy(&root).unwrap());
         // The lock cannot be opened: nothing runs and the state is left alone.
         let before = read_state(&root);
@@ -1134,6 +1149,7 @@ mod tests {
         assert_eq!(log.lines().count(), 1, "only one process ran: {log}");
         let st = read_state(&root);
         assert!(st.ok && st.error.is_empty(), "one consistent final state: {st:?}");
+        wait_free(&root);
         assert!(!lock_busy(&root).unwrap(), "the lock is free at the end");
     }
 
