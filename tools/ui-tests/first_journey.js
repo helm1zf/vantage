@@ -20,8 +20,12 @@ async function open(logged_in){
  t(calls===1,'signed out: Add application saves the job without Claude ('+calls+' script call)');
  // 3. the Dashboard offers the way back to sign-in
  await p.click('nav a[data-view="dash"]'); await p.waitForTimeout(700);
- const hero=await p.evaluate(()=>{ nova.cli={installed:true,logged_in:false}; return heroAct(0); });
- t(/Sign in to Nova/.test(hero)&&!/data-say="Hi Nova/.test(hero),'signed out: the first step on the Dashboard is "Sign in to Nova"');
+ // The setup card is not shown for the complete dummy profile, so its first-step button is rendered from the real heroAct() into the page.
+ const hb=await p.evaluate(()=>{ nova.cli={installed:true,logged_in:false}; const d=document.createElement('div'); d.id='wtiHero'; d.innerHTML=heroAct(0); document.getElementById('view').appendChild(d); const b=d.querySelector('button'); return {text:b.textContent.trim(),chat:b.dataset.chat,say:b.dataset.say||''}; });
+ t(hb.text==='Sign in to Nova'&&hb.chat==='nova'&&hb.say==='','signed out: the first step button reads exactly "Sign in to Nova", opens Nova and carries no drafted message ('+JSON.stringify(hb)+')');
+ await p.click('#wtiHero button'); await p.waitForTimeout(600);
+ t(await dockShown(p),'signed out: "Sign in to Nova" on the Dashboard opens the Nova window');
+ t(!(await p.evaluate(()=>window.__calls.some(c=>c.cmd==='nova_send'))),'signed out: "Sign in to Nova" sends no message by itself');
  await p.close(); await r.b.close();
 
  // 4. signed in: Nova still opens after the tutorial

@@ -58,11 +58,25 @@ async function open(extra){
  t(/Waiting for sign-in/.test(lt)&&!/Searching|Starting/.test(lt),'signed out: the label waits for sign-in: "'+lt+'"');
  t(await sent(p)===0,'signed out: nothing is sent before the sign-in');
  await p.evaluate(()=>{ window.__extra.nova_status={installed:true,logged_in:true}; });
- t(await p.evaluate(()=>{const b=document.getElementById('btnLpSignIn');return !!b&&b.offsetParent!==null;}),'the waiting line has a visible Sign in to Nova button'); await p.click('#btnLpSignIn'); await p.waitForTimeout(9000);
+ const lbl=await p.evaluate(()=>{const b=document.getElementById('btnLpSignIn');return b&&b.offsetParent!==null?b.textContent.trim():'';});
+ t(lbl==='Sign in to Nova','Claude installed: the waiting line shows exactly "Sign in to Nova" ("'+lbl+'")');
+ await p.click('#btnLpSignIn'); await p.waitForTimeout(400);
+ t(await p.evaluate(()=>window.__calls.some(c=>c.cmd==='nova_login')),'Sign in to Nova starts the sign-in directly (nova_login is called)'); await p.waitForTimeout(8600);
  t(await sent(p)===1,'signed in: the waiting report starts once ('+(await sent(p))+' sent)');
  await p.waitForTimeout(3500);
  t(await sent(p)===1,'a later sign-in signal does not send the report again');
  t(/^Starting… since/.test(await lpText(p)),'after sign-in the label is Starting until Sinta starts');
+ await p.close(); await r.b.close();
+
+ // 9b. Claude not installed: the waiting line says exactly "Connect Claude" and opens Nova setup, it does not start a sign-in
+ r=await open({nova_status:{installed:false,logged_in:false}}); p=r.p;
+ await p.click('#btnLpRun'); await p.waitForTimeout(700);
+ const lblSetup=await p.evaluate(()=>{const b=document.getElementById('btnLpSignIn');return b&&b.offsetParent!==null?b.textContent.trim():'';});
+ t(lblSetup==='Connect Claude','Claude not installed: the waiting line shows exactly "Connect Claude" ("'+lblSetup+'")');
+ await p.click('#btnLpSignIn'); await p.waitForTimeout(900);
+ t(!(await p.evaluate(()=>window.__calls.some(c=>c.cmd==='nova_login'))),'Connect Claude sends no sign-in request');
+ t(await p.evaluate(()=>state.view==='dash'&&!!document.getElementById('dock')&&!document.getElementById('dock').hidden),'Connect Claude goes to the Dashboard with the Nova window open (setup)');
+ t(await sent(p)===0,'Connect Claude sends nothing to a chat');
  await p.close(); await r.b.close();
 
  // 10-11. Change search opens the existing settings dialog; Sapa Nova writes the first step into the box and sends nothing
