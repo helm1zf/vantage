@@ -113,7 +113,7 @@ Pakai `--suffix REQ-xxxxx` kalau melamar lewat email atau ada lebih dari satu
 lamaran ke perusahaan yang sama.
 
 **8. Update tracker:** edit `01_user_documents/--usersettings/applications.json`, lalu
-`python3 02_workflow/03_Tracker/build_tracker.py` (script-nya tetap di `03_Tracker/`, cuma
+`python3 ./02_workflow/03_Tracker/build_tracker.py` (script-nya tetap di `03_Tracker/`, cuma
 data sumbernya yang pindah — path default di script udah diarahkan otomatis).
 
 - Begitu folder dibuat di langkah 4, tracker langsung dapat entri baru dengan status

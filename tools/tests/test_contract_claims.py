@@ -151,9 +151,6 @@ class ScriptInventory(unittest.TestCase):
     """script_inventory.json is the one list of kit scripts the SOPs call (and the app calls). These checks keep it true."""
 
     INV = os.path.join(SCRIPTS, "script_inventory.json")
-    # Known exception to the ./--settings/scripts/ call form: build_tracker.py lives in the tracker folder.
-    OUTSIDE_RULE_FORM = {"build_tracker.py"}
-
     @classmethod
     def setUpClass(cls):
         with open(cls.INV, encoding="utf-8") as f:
@@ -189,16 +186,11 @@ class ScriptInventory(unittest.TestCase):
 
     def test_chat_calls_use_the_form_the_app_rule_allows(self):
         for e in self.inv["skrip"]:
-            if e["kelas"] != "chat" or e["nama"] in self.OUTSIDE_RULE_FORM:
+            if e["kelas"] != "chat":
                 continue
             for call in e["bentuk"]:
                 with self.subTest(skrip=e["nama"], call=call):
-                    self.assertTrue(call.startswith("python3 ./--settings/scripts/" + e["nama"]), call)
-
-    def test_the_known_exception_is_still_the_only_one(self):
-        odd = [e["nama"] for e in self.inv["skrip"] if e["kelas"] == "chat" and e["bentuk"]
-               and not e["bentuk"][0].startswith("python3 ./--settings/scripts/")]
-        self.assertEqual(sorted(odd), sorted(self.OUTSIDE_RULE_FORM))
+                    self.assertTrue(call.startswith(f"python3 ./{e['lokasi']}/{e['nama']}"), call)
 
 
 class RefusalFallbacks(unittest.TestCase):
@@ -235,6 +227,56 @@ class RefusalFallbacks(unittest.TestCase):
                 self.assertIn(phrase, text)
                 self.assertIn(outcome, text)
                 self.assertIn("tabel_arah.md", text)
+
+
+class PythonCallsMatchInventory(unittest.TestCase):
+    """Every python call in kit markdown is one the app's shell rule accepts (script_inventory.json: ./<lokasi>/<nama>, no
+    flag before the path), or one of the known refusals below. The test fails on any new call that is neither."""
+
+    CALL = re.compile(r"\bpython3?\s+((?:-\w\s+)*)(\S+)")
+    # Known calls the app refuses by design. Each one needs an owner decision; the test also fails when one disappears.
+    KNOWN_REFUSED = {
+        "./--settings/scripts/apply_update.py": "sop/update.md step 2: app-run update, the agent has no shell for --apply",
+        "./--settings/scripts/backup_user.py": "sop/privasi_backup.md: the same command as the Export account button, offered to the user",
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        with open(ScriptInventory.INV, encoding="utf-8") as f:
+            inv = json.load(f)
+        cls.accepted = {"./" + e["lokasi"] + "/" + e["nama"] for e in inv["skrip"] if e["kelas"] == "chat"}
+        cls.module_calls = {" ".join(c["bentuk"].split()[:3]) for c in inv["perintah_lain"]}
+
+    def calls(self):
+        for path in (p for p in kit_text_files() if p.endswith(".md")):
+            with open(path, encoding="utf-8") as f:
+                for n, line in enumerate(f.read().splitlines(), 1):
+                    for m in self.CALL.finditer(line):
+                        token = re.sub(r"[`\"'.,;:)]+$", "", m.group(2).strip("`\"'"))
+                        yield f"{os.path.relpath(path, ROOT)}:{n}", m.group(0), m.group(1).strip(), token
+
+    def test_every_python_call_is_accepted_or_a_known_refusal(self):
+        bad, refused = [], set()
+        for where, text, flags, token in self.calls():
+            if flags == "-m":
+                if " ".join(text.split()[:3]) not in self.module_calls:
+                    bad.append(f"{where}: {text} is not listed in perintah_lain")
+            elif token.endswith(".py"):
+                if flags:
+                    bad.append(f"{where}: flag before the script path: {text}")
+                elif token in self.accepted:
+                    pass
+                elif token in self.KNOWN_REFUSED:
+                    refused.add(token)
+                else:
+                    bad.append(f"{where}: {text} is not an accepted form")
+            # anything else is prose ("python dari ..."), not a call
+        self.assertEqual(bad, [])
+        self.assertEqual(set(self.KNOWN_REFUSED) - refused, set(), "known refusal no longer in the kit: remove it")
+
+    def test_the_inventory_has_a_form_for_build_tracker_and_account_import(self):
+        self.assertIn("./02_workflow/03_Tracker/build_tracker.py", self.accepted)
+        self.assertIn("./--settings/scripts/account_import.py", self.accepted)
 
 
 if __name__ == "__main__":
