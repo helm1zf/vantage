@@ -1,0 +1,33 @@
+// First journey, signed out: after the tutorial Nova does not open over the page, the floating chat stays off Applications while Claude is not signed in,
+// the Dashboard offers "Sign in to Nova" as the way back, and Add application works without Claude. Signed in, Nova still opens by itself.
+const {launch}=require('./harness.js'); let ok=0,bad=0; const t=(c,m)=>{ require('./report.js').rec(__filename,c,m); if(c) ok++; else { bad++; console.log('FAIL',m);} };
+// A floating chat window (not just the bar of the chat list, which the Dashboard always shows) is open.
+const dockShown=(p)=>p.evaluate(()=>{ const d=document.getElementById('dock'); return !!d&&!d.hidden&&!!d.querySelector('[data-nw="min"]'); });
+async function open(logged_in){
+  const r=await launch({vp:{width:1400,height:1000},extra:{nova_status:{installed:true,logged_in}, run_kit_script:'{"id":"acme-1"}'}}); return r;
+}
+(async()=>{
+ // 1. signed out: Nova does not open after the tutorial, and the Applications page stays clear of the chat window
+ let r=await open(false); let p=r.p;
+ await p.evaluate(()=>{ nova.cli={installed:true,logged_in:false}; novaOpenIfReady(); }); await p.waitForTimeout(600);
+ t(!(await dockShown(p)),'signed out: Nova does not open by itself after the tutorial');
+ await p.click('nav a[data-view="apps"]'); await p.waitForTimeout(700);
+ t(!(await dockShown(p)),'signed out: the chat window does not cover Applications');
+ // 2. Add application works without Claude
+ await p.click('#qaAdd'); await p.waitForTimeout(400);
+ await p.fill('#qaC','Acme GmbH'); await p.fill('#qaR','Werkstudent Data'); await p.click('#dlgOk'); await p.waitForTimeout(900);
+ const calls=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='run_kit_script').length);
+ t(calls===1,'signed out: Add application saves the job without Claude ('+calls+' script call)');
+ // 3. the Dashboard offers the way back to sign-in
+ await p.click('nav a[data-view="dash"]'); await p.waitForTimeout(700);
+ const hero=await p.evaluate(()=>{ nova.cli={installed:true,logged_in:false}; return heroAct(0); });
+ t(/Sign in to Nova/.test(hero)&&!/data-say="Hi Nova/.test(hero),'signed out: the first step on the Dashboard is "Sign in to Nova"');
+ await p.close(); await r.b.close();
+
+ // 4. signed in: Nova still opens after the tutorial
+ r=await open(true); p=r.p;
+ await p.evaluate(()=>{ nova.cli={installed:true,logged_in:true}; novaOpenIfReady(); }); await p.waitForTimeout(700);
+ t(await dockShown(p),'signed in: Nova opens after the tutorial as before');
+ await p.close(); await r.b.close();
+ console.log(bad?('FAILED '+bad+' (passed '+ok+')'):('first_journey: all '+ok+' checks passed')); process.exit(bad?1:0);
+})();

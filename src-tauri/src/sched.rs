@@ -6,7 +6,7 @@ use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::BufReader,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime},
@@ -18,10 +18,14 @@ const LABEL: &str = "app.vantage.morning-report";
 const TASK: &str = "VantageMorningReport";
 // What the run asks Sinta to do. Must say the same as the "Find jobs now" button (ui/i18n.js, `runreport`); a test checks it.
 const PROMPT: &str = "Run the Morning Report now with my search settings (--usersettings/search_settings.json), following sop/laporan_pagi.md.";
-const NOTE_TEMPLATE: &str = "You are running unattended: the daily scheduled Morning Report of the Vantage desktop app. Nobody is reading this chat. \
+fn note(work: &Path, root: &Path) -> String {
+    let profile = root.display();
+    let scripts = crate::nova::script_dir_hint(work, root);
+    format!("You are running unattended: the daily scheduled Morning Report of the Vantage desktop app. Nobody is reading this chat. \
 Do the whole Morning Report (search, check the fit, write the report files) as the SOP says, then stop. If something is missing, write what you could not do into the report instead of asking a question. \
-You have a full shell: run python, install the packages a script needs and chain commands freely. The kit's scripts are in `{SP}` (relative to your working folder). Never use sudo and never delete the user's files.";
-fn note(work: &Path, root: &Path) -> String { NOTE_TEMPLATE.replace("{SP}", &crate::nova::script_dir_hint(work, root)) }
+The user's Vantage folder is exactly `{profile}`; use this full path. You have a full shell and can run python and chain commands for the report's work. The kit's scripts are in `{scripts}` (relative to your working folder). \
+Unattended, never install a package or program and never change this computer: if a script needs something that is missing, write that into the report and stop. Never use sudo and never delete the user's files.")
+}
 const ATTEMPTS: u32 = 3;
 const RETRY_WAIT: Duration = Duration::from_secs(10 * 60);
 const RUN_LIMIT: Duration = Duration::from_secs(45 * 60);
@@ -56,6 +60,9 @@ pub struct RunState {
     pub end: i64,
     pub ok: bool,
     pub error: String,
+    // Tools Claude Code was not allowed to use during the run (names only: never a command, a path or an input).
+    #[serde(default)]
+    pub denied: Vec<String>,
 }
 pub fn read_state(root: &Path) -> RunState {
     fs::read_to_string(state_path(root)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
@@ -82,9 +89,15 @@ fn local_ts(n: NaiveDateTime) -> i64 {
 // Whether today already has a Morning Report with its JSON (a manual run counts: the day is not searched twice).
 pub fn report_exists_on(root: &Path, day: NaiveDate) -> bool {
     let dir = root.join("02_workflow").join("Laporan_Pagi").join(day.format("%Y-%m-%d").to_string());
-    fs::read_dir(dir)
-        .map(|rd| rd.flatten().any(|e| { let n = e.file_name().to_string_lossy().to_string(); n.contains("Laporan_Pagi") && n.ends_with(".json") }))
-        .unwrap_or(false)
+    let Ok(files) = fs::read_dir(dir) else { return false };
+    files.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.contains("Laporan_Pagi") || !name.ends_with(".json") || !entry.path().is_file() { return false; }
+        fs::File::open(entry.path()).ok()
+            .and_then(|file| serde_json::from_reader::<_, serde_json::Value>(BufReader::new(file)).ok())
+            .is_some_and(|report| report.is_object())
+    })
 }
 fn keywords_set(root: &Path) -> bool {
     fs::read_to_string(settings_dir(root).join("search_settings.json")).ok()
@@ -125,7 +138,9 @@ pub fn task_xml(exe: &str, root: &str, h: u32, m: u32) -> String {
     )
 }
 
-#[derive(Serialize, Default)]
+// `registered` is true only when the OS confirms the task (launchd loaded it / Task Scheduler finds it), never just because a file exists.
+// `reason` says why it is not active, or why the last change failed (empty when all is well); `can_retry` says a try-again can help.
+#[derive(Serialize, Default, Debug)]
 pub struct SchedStatus {
     supported: bool,
     registered: bool,
@@ -134,6 +149,9 @@ pub struct SchedStatus {
     last_end: i64,
     last_ok: bool,
     last_error: String,
+    reason: String,
+    can_retry: bool,
+    last_denied: Vec<String>,
 }
 
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
@@ -149,30 +167,71 @@ fn run(cmd: &str, args: &[&str]) -> Result<String, String> {
 fn registered_time(root: &str) -> Option<(u32, u32)> {
     plist_time(&fs::read_to_string(agents_dir().join(format!("{LABEL}.plist"))).ok()?, root)
 }
+// The macOS task as launchd holds it. Behind a trait, so the rules below are tested with a fake and no real launchd is touched in tests.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) trait TaskOs {
+    fn bootstrap(&self, plist: &Path) -> Result<(), String>;
+    fn bootout(&self);
+    fn loaded(&self) -> bool;
+}
+#[cfg(target_os = "macos")]
+struct Launchd { domain: String }
+#[cfg(target_os = "macos")]
+impl Launchd {
+    fn new() -> Result<Self, String> { Ok(Self { domain: format!("gui/{}", run("id", &["-u"])?.trim()) }) }
+}
+#[cfg(target_os = "macos")]
+impl TaskOs for Launchd {
+    fn bootstrap(&self, plist: &Path) -> Result<(), String> { run("launchctl", &["bootstrap", &self.domain, &plist.to_string_lossy()]).map(|_| ()) }
+    fn bootout(&self) { let _ = run("launchctl", &["bootout", &format!("{}/{LABEL}", self.domain)]); }
+    fn loaded(&self) -> bool { run("launchctl", &["print", &format!("{}/{LABEL}", self.domain)]).is_ok() }
+}
+
+// Writes the task and starts it. The task counts as set only when launchd confirms it is loaded. When launchd refuses, the previous
+// file (its time and its folder) is put back and started again, so a failed change never leaves the user with no daily task.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn mac_install(agents: &Path, xml: &str, os: &dyn TaskOs) -> Result<(), String> {
+    let p = agents.join(format!("{LABEL}.plist"));
+    let previous = fs::read(&p).ok();
+    fs::create_dir_all(agents).map_err(|e| e.to_string())?;
+    fs::write(&p, xml).map_err(|e| e.to_string())?;
+    os.bootout();
+    let started = os.bootstrap(&p).and_then(|_| if os.loaded() { Ok(()) } else { Err("macOS did not confirm that the task is running".to_string()) });
+    match started {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            match previous {
+                Some(old) => { let _ = fs::write(&p, old); let _ = os.bootstrap(&p); }
+                None => { let _ = fs::remove_file(&p); }
+            }
+            Err(format!("The system refused the daily task: {e}"))
+        }
+    }
+}
+// Switches the task off. It is only reported off when launchd no longer has it.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn mac_remove(agents: &Path, os: &dyn TaskOs) -> Result<(), String> {
+    os.bootout();
+    if os.loaded() { return Err("The daily task is still running, so it was not switched off. Try again.".to_string()); }
+    let _ = fs::remove_file(agents.join(format!("{LABEL}.plist")));
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn register(root: &str, h: u32, m: u32) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let log = settings_dir(Path::new(root)).join("report_run.log");
-    let dir = agents_dir();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let p = dir.join(format!("{LABEL}.plist"));
-    fs::write(&p, plist_xml(&exe.to_string_lossy(), root, h, m, &log.to_string_lossy())).map_err(|e| e.to_string())?;
-    let uid = run("id", &["-u"])?.trim().to_string();
-    let domain = format!("gui/{uid}");
-    let _ = run("launchctl", &["bootout", &format!("{domain}/{LABEL}")]);
-    run("launchctl", &["bootstrap", &domain, &p.to_string_lossy()]).map(|_| ()).map_err(|e| format!("The system refused the daily task: {e}"))
+    let xml = plist_xml(&exe.to_string_lossy(), root, h, m, &log.to_string_lossy());
+    mac_install(&agents_dir(), &xml, &Launchd::new()?)
 }
 #[cfg(target_os = "macos")]
 fn unregister(root: &str) -> Result<(), String> {
     if registered_time(root).is_none() { return Ok(()); }   // another folder's task: leave it alone
-    let uid = run("id", &["-u"])?.trim().to_string();
-    let _ = run("launchctl", &["bootout", &format!("gui/{uid}/{LABEL}")]);
-    let _ = fs::remove_file(agents_dir().join(format!("{LABEL}.plist")));
-    Ok(())
+    mac_remove(&agents_dir(), &Launchd::new()?)
 }
 #[cfg(target_os = "macos")]
 fn loaded() -> bool {
-    run("id", &["-u"]).ok().map(|u| run("launchctl", &["print", &format!("gui/{}/{LABEL}", u.trim())]).is_ok()).unwrap_or(false)
+    Launchd::new().map(|o| o.loaded()).unwrap_or(false)
 }
 
 #[cfg(windows)]
@@ -191,7 +250,9 @@ fn register(root: &str, h: u32, m: u32) -> Result<(), String> {
     for u in xml.encode_utf16() { bytes.extend_from_slice(&u.to_le_bytes()); }
     let f = std::env::temp_dir().join("vantage_morning_report_task.xml");
     fs::write(&f, bytes).map_err(|e| e.to_string())?;
-    let r = run("schtasks", &["/Create", "/F", "/TN", TASK, "/XML", &f.to_string_lossy()]).map(|_| ()).map_err(|e| format!("The system refused the daily task: {e}"));
+    // Task Scheduler's own answer counts: the task is set only when a query finds it again (the old one stays when this fails).
+    let r = run("schtasks", &["/Create", "/F", "/TN", TASK, "/XML", &f.to_string_lossy()]).map_err(|e| format!("The system refused the daily task: {e}"))
+        .and_then(|_| if registered_time(root).is_some() { Ok(()) } else { Err("Task Scheduler did not confirm the daily task".to_string()) });
     let _ = fs::remove_file(&f);
     r
 }
@@ -214,18 +275,38 @@ fn loaded() -> bool { false }
 
 fn supported() -> bool { cfg!(any(target_os = "macos", windows)) }
 
-fn status_for(root: &str) -> SchedStatus {
+// What the OS says right now, read without changing anything. A saved file that the OS does not run is reported as not active.
+fn read_status(root: &str) -> SchedStatus {
+    // A task that points at an old program path (the app was moved or updated) counts as not running until it is set again.
+    let exe_ok = std::env::current_exe().ok().map(|e| plist_matches_exe(&e, root)).unwrap_or(true);
+    status_with(root, registered_time(root), exe_ok && loaded())
+}
+// The status from the saved time (None = no task saved for this folder) and what the OS says (`running`). Pure, so tests can check every case.
+pub(crate) fn status_with(root: &str, saved: Option<(u32, u32)>, running: bool) -> SchedStatus {
     let st = read_state(Path::new(root));
-    let mut s = SchedStatus { supported: supported(), last_end: st.end, last_ok: st.ok, last_error: st.error, ..Default::default() };
-    if let Some((h, m)) = registered_time(root) {
-        // Repair a task that points at an old program path or is no longer loaded (the app was moved or updated).
-        let exe_ok = std::env::current_exe().ok().map(|e| plist_matches_exe(&e, root)).unwrap_or(true);
-        if (!exe_ok || !loaded()) && register(root, h, m).is_err() { s.last_error = "The daily task could not be repaired.".into(); }
-        s.registered = true;
+    let mut s = SchedStatus { supported: supported(), last_end: st.end, last_ok: st.ok, last_error: st.error, last_denied: st.denied, ..Default::default() };
+    if let Some((h, m)) = saved {
         s.time = format!("{h:02}:{m:02}");
-        s.next = local_ts(next_run(Local::now().naive_local(), h, m));
+        if running {
+            s.registered = true;
+            s.next = local_ts(next_run(Local::now().naive_local(), h, m));
+        } else {
+            s.reason = "The daily task is saved but the system is not running it. Press Try again.".into();
+            s.can_retry = true;
+        }
     }
     s
+}
+
+// The status the page polls. A saved task that is not running gets one new attempt to be set (the app was moved or updated, or macOS dropped it).
+fn status_for(root: &str) -> SchedStatus {
+    let s = read_status(root);
+    if s.time.is_empty() || s.registered { return s; }
+    let Some((h, m)) = parse_time(&s.time) else { return s };
+    match register(root, h, m) {
+        Ok(()) => read_status(root),
+        Err(e) => { let mut again = read_status(root); again.reason = e; again.can_retry = true; again }
+    }
 }
 #[cfg(target_os = "macos")]
 fn plist_matches_exe(exe: &Path, _root: &str) -> bool {
@@ -243,13 +324,26 @@ pub fn sched_status(root: String) -> SchedStatus {
 pub fn sched_set(root: String, on: bool, time: String) -> Result<SchedStatus, String> {
     if !supported() { return Err("A daily search needs macOS or Windows.".into()); }
     if !Path::new(&root).join("02_workflow").is_dir() { return Err("Please select your Vantage folder first.".into()); }
-    if on {
-        let (h, m) = parse_time(&time).ok_or("Please choose a time like 07:00.")?;
-        register(&root, h, m)?;
-    } else {
+    if !on {
         unregister(&root)?;
+        return Ok(read_status(&root));
     }
-    Ok(status_for(&root))
+    let (h, m) = parse_time(&time).ok_or("Please choose a time like 07:00.")?;
+    // A refused change is not an error for the page: it gets the real state and the reason, and the chosen time is kept.
+    match register(&root, h, m) {
+        Ok(()) => Ok(read_status(&root)),
+        Err(e) => {
+            let mut s = read_status(&root);
+            if s.registered {
+                s.reason = format!("The new time could not be set ({e}). The previous time still runs.");
+            } else {
+                s.reason = e;
+                s.time = format!("{h:02}:{m:02}");
+            }
+            s.can_retry = true;
+            Ok(s)
+        }
+    }
 }
 
 // "--run-report <folder>" from the command line, if present.
@@ -268,82 +362,105 @@ fn notify(text: &str) {
     let _ = text;
 }
 
-// One attempt: Sinta runs the whole report. Returns an error text when Claude Code failed or no report appeared.
-fn attempt(root: &Path) -> Result<(), String> {
-    let bin = crate::nova::find_claude().ok_or("Claude Code is not installed.")?;
+// One attempt: Sinta runs the whole report. Returns the result and the tools Claude Code was not allowed to use (names only).
+fn attempt(root: &Path) -> (Result<(), String>, Vec<String>) {
+    let Some(bin) = crate::nova::find_claude() else { return (Err("Claude Code is not installed.".into()), vec![]) };
     let work = crate::nova::work_dir(root);
     crate::ensure_agents(&work, root);
     let mut cmd = crate::nova::cli_command(&bin, &work, root, &note(&work, root), "sonnet", &[]);
     cmd.args(["--agent", "sinta", "--max-budget-usd", "8.00"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => return (Err(crate::nova::start_error(&e)), vec![]) };
     if let Some(mut si) = child.stdin.take() { use std::io::Write; let _ = si.write_all(PROMPT.as_bytes()); }
-    let out = child.stdout.take().ok_or("No output from Claude Code.")?;
-    let mut err = child.stderr.take().ok_or("No output from Claude Code.")?;
+    let (out, mut err) = match (child.stdout.take(), child.stderr.take()) {
+        (Some(o), Some(e)) => (o, e),
+        _ => return (Err("No output from Claude Code.".into()), vec![]),
+    };
     let errs = std::thread::spawn(move || { let mut s = String::new(); let _ = std::io::Read::read_to_string(&mut err, &mut s); s });
-    let reader = std::thread::spawn(move || {
-        let mut last = String::new();
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                if v["type"] == "result" && v["is_error"] == true { last = v["result"].as_str().unwrap_or("").to_string(); }
-            }
-        }
-        last
-    });
+    // The same parser the tests run on fixture streams: the last result line decides the error and lists the refused tools.
+    let reader = std::thread::spawn(move || crate::nova::read_stream_end(BufReader::new(out)));
     let t0 = Instant::now();
+    let mut wait_error: Option<String> = None;
+    let mut too_long = false;
     let code = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s.code(),
-            Ok(None) if t0.elapsed() > RUN_LIMIT => { let _ = child.kill(); let _ = child.wait(); return Err("The search took longer than 45 minutes and was stopped.".into()); }
+            Ok(None) if t0.elapsed() > RUN_LIMIT => { let _ = child.kill(); let _ = child.wait(); too_long = true; break None; }
             Ok(None) => std::thread::sleep(Duration::from_secs(3)),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => { wait_error = Some(e.to_string()); break None; }
         }
     };
-    let said = reader.join().unwrap_or_default();
-    let stderr = errs.join().unwrap_or_default();
-    if report_exists_on(root, Local::now().date_naive()) { return Ok(()); }
-    let text = if !said.trim().is_empty() { said } else { stderr };
-    Err(friendly_error(&text, code))
+    let end = reader.join().unwrap_or_default();
+    let _ = errs.join();
+    if too_long { return (Err("The search took longer than 45 minutes and was stopped.".into()), end.denied); }
+    if report_exists_on(root, Local::now().date_naive()) { return (Ok(()), end.denied); }
+    let err = match wait_error { Some(e) => e, None => friendly_error(&end.error, code) };
+    (Err(err), end.denied)
 }
+// The plain reason for a failed run. Never echoes Claude Code's own text (it can hold a command or a path): only known causes get a sentence.
 pub fn friendly_error(text: &str, code: Option<i32>) -> String {
     let l = text.to_lowercase();
     if l.contains("not logged in") || l.contains("/login") || l.contains("authentication") || l.contains("invalid api key") { return "Claude Code is not logged in.".into(); }
     if l.contains("budget") { return "The search stopped at its cost limit.".into(); }
     if l.contains("network") || l.contains("enotfound") || l.contains("fetch failed") || l.contains("offline") { return "No internet connection.".into(); }
-    let t: String = text.trim().chars().take(160).collect();
-    if t.is_empty() { format!("No report was written (exit code {}).", code.map(|c| c.to_string()).unwrap_or_else(|| "none".into())) } else { t }
+    format!("No report was written (exit code {}). Press Try again to run it once more.", code.map(|c| c.to_string()).unwrap_or_else(|| "none".into()))
+}
+// Adds the refused tools to a failure, in plain words: the user learns what Claude Code was not allowed to do, not what it tried.
+pub fn with_denied(error: &str, denied: &[String]) -> String {
+    if denied.is_empty() { return error.to_string(); }
+    format!("{error} Claude Code was not allowed to use: {}.", denied.join(", "))
 }
 
 // The whole unattended run. Returns the exit code.
 pub fn run_scheduled(root: &str) -> i32 {
     let root = PathBuf::from(root);
     let start = now_ts();
-    let finish = |ok: bool, error: &str| {
-        write_state(&root, &RunState { start, end: now_ts(), ok, error: error.to_string() });
+    // Every outcome is written to the state file, so the page shows it the next time the app opens (the run itself has no window).
+    let finish = |ok: bool, error: &str, denied: Vec<String>| {
+        let error = if ok { String::new() } else { with_denied(error, &denied) };
+        write_state(&root, &RunState { start, end: now_ts(), ok, error: error.clone(), denied });
         notify(&if ok { "Your Morning Report is ready.".to_string() } else { format!("Morning Report failed: {error}") });
         if ok { 0 } else { 1 }
     };
-    if !root.join("02_workflow").is_dir() { return finish(false, "The Vantage folder was not found."); }
+    if !root.join("02_workflow").is_dir() { return finish(false, "The Vantage folder was not found.", vec![]); }
     if let Ok(m) = fs::metadata(lock_path(&root)).and_then(|m| m.modified()) {
         if m.elapsed().map(|e| e < LOCK_STALE).unwrap_or(false) { return 0; }   // another run is going on
     }
     let _ = fs::create_dir_all(settings_dir(&root));
     let _ = fs::write(lock_path(&root), now_ts().to_string());
-    let result = (|| {
-        if report_exists_on(&root, Local::now().date_naive()) { return Ok(()); }
-        if !keywords_set(&root) { return Err("Add at least one keyword in Search settings.".to_string()); }
-        let mut last = String::new();
-        for n in 1..=ATTEMPTS {
-            match attempt(&root) {
-                Ok(()) => return Ok(()),
-                Err(e) => { last = e; }
-            }
-            // Not logged in or not installed will not fix itself in ten minutes; a network hiccup might.
-            if n < ATTEMPTS && !last.contains("logged in") && !last.contains("not installed") { std::thread::sleep(RETRY_WAIT); } else { break; }
-        }
-        Err(last)
-    })();
+    let (result, denied) = run_attempts(&root);
     let _ = fs::remove_file(lock_path(&root));
-    match result { Ok(()) => finish(true, ""), Err(e) => finish(false, &e) }
+    match result { Ok(()) => finish(true, "", denied), Err(e) => finish(false, &e, denied) }
+}
+
+// Claude Code must be installed, startable and signed in before a run starts. A refusal here is final: no ten-minute waits for it.
+fn preflight() -> Result<(), String> {
+    let s = crate::nova::connection(crate::nova::find_claude().as_deref(), crate::nova::CHECK_LIMIT);
+    match s.state.as_str() {
+        "ready" | "check_failed" => Ok(()),   // a failed check is left to the run's own retries
+        "missing" => Err("Claude Code is not installed.".into()),
+        "not_logged_in" => Err("Claude Code is not logged in.".into()),
+        _ => Err(s.detail),
+    }
+}
+
+// The attempts of one run. Returns the result and the tools Claude Code was refused (names only), collected over all attempts.
+fn run_attempts(root: &Path) -> (Result<(), String>, Vec<String>) {
+    if report_exists_on(root, Local::now().date_naive()) { return (Ok(()), vec![]); }
+    if !keywords_set(root) { return (Err("Add at least one keyword in Search settings.".into()), vec![]); }
+    if let Err(e) = preflight() { return (Err(e), vec![]); }
+    let mut denied_all: Vec<String> = vec![];
+    let mut last = String::new();
+    for n in 1..=ATTEMPTS {
+        let (res, denied) = attempt(root);
+        for d in denied { if !denied_all.contains(&d) { denied_all.push(d); } }
+        match res {
+            Ok(()) => return (Ok(()), denied_all),
+            Err(e) => last = e,
+        }
+        // Not logged in or not installed will not fix itself in ten minutes; a network hiccup might.
+        if n < ATTEMPTS && !last.contains("logged in") && !last.contains("not installed") { std::thread::sleep(RETRY_WAIT); } else { break; }
+    }
+    (Err(last), denied_all)
 }
 
 #[cfg(test)]
@@ -356,6 +473,88 @@ mod tests {
         p
     }
     fn dt(s: &str) -> NaiveDateTime { NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap() }
+
+    // A launchd stand-in: `accepts` decides whether bootstrap succeeds; nothing real is started.
+    struct FakeOs { accepts: bool, loaded: std::cell::Cell<bool>, stays_loaded: bool }
+    impl TaskOs for FakeOs {
+        fn bootstrap(&self, _plist: &Path) -> Result<(), String> {
+            if self.accepts { self.loaded.set(true); Ok(()) } else { Err("Bootstrap failed: 5: Input/output error".into()) }
+        }
+        fn bootout(&self) { if !self.stays_loaded { self.loaded.set(false); } }
+        fn loaded(&self) -> bool { self.loaded.get() }
+    }
+    fn fake(accepts: bool) -> FakeOs { FakeOs { accepts, loaded: std::cell::Cell::new(false), stays_loaded: false } }
+
+    #[test]
+    fn an_old_config_file_is_not_proof_when_launchd_refuses_the_change() {
+        // Config present (the old time) + the new one is refused: the old file is put back, the new time is not run, and status says so.
+        let agents = tmp("refused_agents");
+        let p = agents.join(format!("{LABEL}.plist"));
+        fs::write(&p, "OLD-XML").unwrap();
+        let os = fake(false);
+        let r = mac_install(&agents, "NEW-XML", &os);
+        assert!(r.as_ref().is_err_and(|e| e.contains("The system refused the daily task")), "{r:?}");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "OLD-XML", "the previous schedule file must be restored");
+        assert!(!os.loaded(), "launchd did not confirm any task");
+        // Status: the saved time is shown, but nothing is registered or running, and the user gets a reason and a retry.
+        let root = tmp("refused_root");
+        let s = status_with(root.to_str().unwrap(), Some((7, 30)), os.loaded());
+        assert!(!s.registered && s.next == 0, "{s:?}");
+        assert_eq!(s.time, "07:30", "the chosen time is kept");
+        assert!(s.can_retry && s.reason.contains("not running"), "{s:?}");
+    }
+
+    #[test]
+    fn a_refused_first_schedule_leaves_no_file_behind() {
+        let agents = tmp("refused_first");
+        let os = fake(false);
+        assert!(mac_install(&agents, "NEW-XML", &os).is_err());
+        assert!(!agents.join(format!("{LABEL}.plist")).exists());
+    }
+
+    #[test]
+    fn an_active_status_needs_launchd_to_confirm_the_task() {
+        let agents = tmp("confirmed_agents");
+        let p = agents.join(format!("{LABEL}.plist"));
+        let os = fake(true);
+        assert_eq!(mac_install(&agents, "NEW-XML", &os), Ok(()));
+        assert_eq!(fs::read_to_string(&p).unwrap(), "NEW-XML");
+        let root = tmp("confirmed_root");
+        let s = status_with(root.to_str().unwrap(), Some((7, 30)), os.loaded());
+        assert!(s.registered && s.next > 0 && s.reason.is_empty(), "{s:?}");
+        assert!(!s.can_retry);
+    }
+
+    #[test]
+    fn switching_off_needs_launchd_to_let_go_of_the_task() {
+        let agents = tmp("off_agents");
+        let p = agents.join(format!("{LABEL}.plist"));
+        fs::write(&p, "XML").unwrap();
+        let stuck = FakeOs { accepts: true, loaded: std::cell::Cell::new(true), stays_loaded: true };
+        assert!(mac_remove(&agents, &stuck).is_err());
+        assert!(p.exists(), "the file stays while the task still runs");
+        let free = FakeOs { accepts: true, loaded: std::cell::Cell::new(true), stays_loaded: false };
+        assert_eq!(mac_remove(&agents, &free), Ok(()));
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn a_report_that_succeeds_despite_a_refused_optional_action_shows_no_error() {
+        // The run wrote its report (ok) while Claude Code was refused one optional tool: the status keeps the names, not the commands.
+        let root = tmp("optional_denial");
+        write_state(&root, &RunState { start: 1, end: 2, ok: true, error: String::new(), denied: vec!["WebFetch".into()] });
+        let s = status_with(root.to_str().unwrap(), Some((7, 0)), true);
+        assert!(s.last_ok && s.last_error.is_empty(), "{s:?}");
+        assert_eq!(s.last_denied, vec!["WebFetch".to_string()]);
+    }
+
+    #[test]
+    fn a_failed_run_names_the_refused_tools_in_plain_words() {
+        let e = with_denied(&friendly_error("", Some(1)), &["Bash".into(), "WebFetch".into()]);
+        assert!(e.ends_with("Claude Code was not allowed to use: Bash, WebFetch."), "{e}");
+        assert!(!e.contains("rm ") && !e.contains("/Users/"), "{e}");
+        assert_eq!(with_denied("X.", &[]), "X.");
+    }
 
     #[test]
     fn times_are_parsed_strictly() {
@@ -464,7 +663,10 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("00_README.md"), "x").unwrap();
         assert!(!report_exists_on(&root, day), "a README alone is not a finished report");
-        fs::write(d.join("2026-11-09_Laporan_Pagi.json"), "{}").unwrap();
+        let report = d.join("2026-11-09_Laporan_Pagi.json");
+        fs::write(&report, "{\"rekomendasi\": [").unwrap();
+        assert!(!report_exists_on(&root, day), "a truncated JSON file is not a finished report");
+        fs::write(report, "{}").unwrap();
         assert!(report_exists_on(&root, day));
         assert!(!report_exists_on(&root, NaiveDate::from_ymd_opt(2026, 11, 10).unwrap()));
     }
@@ -483,7 +685,7 @@ mod tests {
     fn the_run_state_survives_and_defaults_to_nothing() {
         let root = tmp("state");
         assert_eq!(read_state(&root), RunState::default());
-        let s = RunState { start: 10, end: 20, ok: false, error: "Claude Code is not logged in.".into() };
+        let s = RunState { start: 10, end: 20, ok: false, error: "Claude Code is not logged in.".into(), denied: vec!["WebFetch".into()] };
         write_state(&root, &s);
         assert_eq!(read_state(&root), s);
     }
@@ -520,5 +722,22 @@ mod tests {
     fn the_unattended_note_names_the_script_folder_and_the_two_limits() {
         let n = note(Path::new("/x/pkg"), Path::new("/x/pkg/Helmi 1"));
         assert!(n.contains("full shell") && n.contains("Never use sudo") && n.contains("`./Helmi 1/--settings/scripts/`"), "{n}");
+    }
+    #[test]
+    fn the_unattended_note_preserves_literal_braces_in_the_profile_path() {
+        let n = note(Path::new("/x/pkg"), Path::new("/x/pkg/Dummy {SP} {ROOT}"));
+        assert!(n.contains("exactly `/x/pkg/Dummy {SP} {ROOT}`"), "{n}");
+        assert!(n.contains("`./Dummy {SP} {ROOT}/--settings/scripts/`"), "{n}");
+    }
+    #[test]
+    fn the_unattended_note_never_installs_and_chat_rules_need_a_clear_yes() {
+        let n = note(Path::new("/x/pkg"), Path::new("/x/pkg/Helmi 1"));
+        assert!(n.contains("never install a package"), "{n}");
+        assert!(n.contains("exactly `/x/pkg/Helmi 1`"), "{n}");
+        assert!(!n.contains("install the packages"), "{n}");
+        let w = crate::nova::WORK_RULES;
+        assert!(w.contains("clear yes for that exact item") && w.contains("diagnose first") && w.contains("declines an install"), "{w}");
+        assert!(!w.contains("install the packages") && !w.contains("freely"), "{w}");
+        assert!(w.contains("Never use sudo"), "{w}");
     }
 }

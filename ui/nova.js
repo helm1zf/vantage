@@ -518,6 +518,7 @@ async function novaLogin(){
     if ((s && s.logged_in) || Date.now() > until){
       clearInterval(novaLoginPoll);
       if (s){ nova.cli = s; novaRefresh(); }
+      if (s && s.logged_in && typeof lpResume === "function") lpResume();   // a report that waited for sign-in starts now (once)
       if (!(s && s.logged_in)) toast(ft("Not signed in yet. Press Sign in again when you are ready.", "Noch nicht angemeldet. Drücke erneut auf Anmelden, wenn du so weit bist.", "Belum masuk. Tekan Masuk lagi kalau sudah siap."));
     }
   }, 3000);
@@ -567,7 +568,8 @@ async function novaSend(say, opts){
   const att = say === undefined ? novaAtt(c.id) : [];
   if (att.some(f => f.busy)){ toast(trText("Still copying your file…")); return; }
   const files = att.map(f => NOVA_ATT_DIR + "/" + f.name);
-  if ((!text && !files.length) || st.run || !folder) return;
+  if (!text && !files.length) return;
+  if (st.run || !folder){ novaHook(opts.hooks, "onEnd", {error: st.run ? "Nova is still busy with another request. Try again when it finishes." : "Choose your Vantage folder first."}); return; }
   await novaLoad();
   // Who answers: a button or a named member goes straight to that member's own session; the rest goes to the chat's own agent (Nova for the group).
   const direct = opts.agent !== undefined ? opts.agent : (c.group ? novaRoute(text) : "");
@@ -576,7 +578,7 @@ async function novaSend(say, opts){
   if (files.length) m.files = files;
   st.msgs.push(m); novaKeep(c.id, m);
   if (say === undefined){ st.draft = ""; if (ta) ta.value = ""; nova.att[c.id] = []; }
-  st.run = {text:"", task:null, streamed:false, used:[], tidy:!!opts.tidy, limStart:novaLimNow(), agent:direct, skey, parents:{}, tk:{}};
+  st.run = {text:"", task:null, streamed:false, used:[], tidy:!!opts.tidy, limStart:novaLimNow(), agent:direct, skey, parents:{}, tk:{}, hooks:opts.hooks || null};
   if (state.view !== "inbox" || !opts.tidy) novaRefresh(c.id); else render();
   const quick = opts.tidy || direct || files.length ? {text:""} : await novaQuick(c, st.msgs, text);
   // The Haiku check is counted with the reply it led to.
@@ -618,6 +620,12 @@ function novaWaitIdle(id){
   }, 4000);
 }
 
+// Optional callbacks of one request (the Morning Report waits for its start and its end). A callback fires once and never breaks the chat.
+function novaHook(hooks, name, arg){
+  if (!hooks || typeof hooks[name] !== "function") return;
+  const f = hooks[name]; hooks[name] = null;
+  try { f(arg); } catch (e) { console.error(e); }
+}
 function novaFinish(id){
   const st = novaSt(id), r = st.run; if (!r) return;
   const limUsed = novaLimDiff(r.limStart, r.limEnd);
@@ -631,6 +639,7 @@ function novaFinish(id){
   const m = Object.assign({role:"nova", text:r.text.trim(), at:Date.now()}, r.error ? {error:r.error} : {}, r.quick ? {quick:true} : {},
     r.use ? {use:r.use} : {}, r.agent ? {agent:r.agent} : {}, r.used.length ? {used:[...new Set(r.used)]} : {}, novaByAgent(r) ? {byAgent:novaByAgent(r)} : {}, (r.denied || []).some(x => x.cmd) ? {denied:r.denied.filter(x => x.cmd).map(x => x.cmd)} : {});
   st.run = null;
+  novaHook(r.hooks, "onEnd", m);
   if (m.text || m.error){ st.msgs.push(m); novaKeep(id, m); }
   if (r.tidy && !r.error) novaTidyApply(id, m.use);
   else if (r.tidy){ novaNotify(id, r.error); if (state.view === "inbox") render(); }
@@ -665,6 +674,7 @@ if (T && T.event) T.event.listen("nova-event", (e) => {
   if (ev.type === "system" && ev.subtype === "init" && ev.session_id && !r.saved){
     r.saved = true;
     r.sid = ev.session_id;
+    novaHook(r.hooks, "onStart");
   }
   // Tokens per agent: every message of a member (they carry the id of the call that started them) is counted for that member, the rest for the one who answers.
   if (ev.type === "assistant" && ev.message && ev.message.usage && ev.message.id){

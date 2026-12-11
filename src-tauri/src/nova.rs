@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Mutex,
+    time::Duration,
 };
 use tauri::{AppHandle, Emitter};
 
@@ -80,24 +81,84 @@ fn claude_cmd(bin: &Path) -> Command {
     c
 }
 
-#[derive(Serialize)]
-pub struct CliStatus { installed: bool, version: String, logged_in: bool, method: String, plan: String }
+// What the page shows about the connection. `state` says WHY Claude Code is not ready, so the page can tell the user the right next step:
+// "missing" (not installed), "blocked" (the file is there but this computer will not start it), "not_logged_in",
+// "check_failed" (the check itself failed or timed out: try again), "ready". installed/logged_in keep their old meaning.
+#[derive(Serialize, Debug)]
+pub struct CliStatus { installed: bool, version: String, logged_in: bool, method: String, plan: String, pub(crate) state: String, pub(crate) detail: String }
+
+// How long one quick check of Claude Code may take before it counts as "check_failed" (a stuck CLI must never hang Vantage).
+pub(crate) const CHECK_LIMIT: Duration = Duration::from_secs(20);
+
+// Outcome of a short command: it ran (with its exit success and its output), it could not be started, or it took too long.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Probe { Ran { ok: bool, stdout: String }, Start(String), Timeout }
+
+// Plain words for "could not start": the file exists, so the cause is this computer, not a missing install.
+pub(crate) fn start_error(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => "This computer does not allow Vantage to start Claude Code (permission denied).".to_string(),
+        _ => "Claude Code could not be started on this computer.".to_string(),
+    }
+}
+
+// Drain stdout independently and apply the same deadline to the child and its output.
+pub(crate) fn bounded(cmd: &mut Command, limit: Duration) -> Probe {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => return Probe::Start(start_error(&e)) };
+    let so = child.stdout.take();
+    let (send, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stdout = String::new();
+        if let Some(mut pipe) = so { let _ = pipe.read_to_string(&mut stdout); }
+        let _ = send.send(stdout);
+    });
+    let t0 = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return match output.recv_timeout(limit.saturating_sub(t0.elapsed())) {
+                Ok(stdout) => Probe::Ran { ok: st.success(), stdout },
+                Err(_) => Probe::Timeout,
+            },
+            Ok(None) if t0.elapsed() >= limit => { let _ = child.kill(); let _ = child.wait(); return Probe::Timeout; }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50).min(limit.saturating_sub(t0.elapsed()))),
+            Err(e) => return Probe::Start(start_error(&e)),
+        }
+    }
+}
+
+// The connection state of a Claude Code file (None = not installed). Pure in its inputs, so tests can point it at fixture scripts.
+pub(crate) fn connection(bin: Option<&Path>, limit: Duration) -> CliStatus {
+    let mut s = CliStatus { installed: false, version: String::new(), logged_in: false, method: String::new(), plan: String::new(), state: "missing".into(), detail: "Claude Code is not installed yet.".into() };
+    let Some(bin) = bin else { return s };
+    s.installed = true;
+    match bounded(claude_cmd(bin).arg("--version"), limit) {
+        Probe::Start(e) => { s.state = "blocked".into(); s.detail = e; return s; }
+        Probe::Timeout => { s.state = "check_failed".into(); s.detail = "Claude Code did not answer in time.".into(); return s; }
+        Probe::Ran { ok: false, .. } => { s.state = "check_failed".into(); s.detail = "Claude Code did not start properly.".into(); return s; }
+        Probe::Ran { stdout, .. } => s.version = stdout.trim().to_string(),
+    }
+    match bounded(claude_cmd(bin).args(["auth", "status"]), limit) {
+        Probe::Start(e) => { s.state = "blocked".into(); s.detail = e; }
+        Probe::Timeout => { s.state = "check_failed".into(); s.detail = "The sign-in check took too long.".into(); }
+        Probe::Ran { stdout, .. } => match serde_json::from_str::<serde_json::Value>(&stdout) {
+            Ok(auth) if auth["loggedIn"].is_boolean() => {
+                s.logged_in = auth["loggedIn"] == true;
+                s.method = auth["authMethod"].as_str().unwrap_or("").to_string();
+                s.plan = auth["subscriptionType"].as_str().unwrap_or("").to_string();
+                if s.logged_in { s.state = "ready".into(); s.detail = String::new(); }
+                else { s.state = "not_logged_in".into(); s.detail = "Claude Code is not signed in yet.".into(); }
+            }
+            _ => { s.state = "check_failed".into(); s.detail = "Claude Code answered in a way Vantage could not read.".into(); }
+        },
+    }
+    s
+}
 
 #[tauri::command]
 pub async fn nova_status() -> CliStatus {
-    tauri::async_runtime::spawn_blocking(|| {
-        let Some(bin) = find_claude() else { return CliStatus { installed: false, version: String::new(), logged_in: false, method: String::new(), plan: String::new() } };
-        let version = claude_cmd(&bin).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        let auth: serde_json::Value = claude_cmd(&bin).args(["auth", "status"]).output().ok()
-            .and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
-        CliStatus {
-            installed: true,
-            version,
-            logged_in: auth["loggedIn"].as_bool().unwrap_or(false),
-            method: auth["authMethod"].as_str().unwrap_or("").to_string(),
-            plan: auth["subscriptionType"].as_str().unwrap_or("").to_string(),
-        }
-    }).await.unwrap_or(CliStatus { installed: false, version: String::new(), logged_in: false, method: String::new(), plan: String::new() })
+    tauri::async_runtime::spawn_blocking(|| connection(find_claude().as_deref(), CHECK_LIMIT))
+        .await.unwrap_or_else(|_| connection(None, CHECK_LIMIT))
 }
 
 // Anthropic's official installer, exactly as published in the Claude Code docs.
@@ -115,13 +176,14 @@ pub async fn nova_install() -> Result<String, String> {
 }
 
 // Claude Code's own sign-in (it opens the Claude login page in the browser). Its messages are forwarded as
-// "nova-login" events so the page can show a link if the browser does not open by itself.
+// "nova-login" events so the page can show a link if the browser does not open by itself. When the login command ends,
+// "nova-login-done" {code} says how it ended (0 = finished); the page then reads nova_status to see whether the sign-in took.
 #[tauri::command]
 pub fn nova_login(app: AppHandle) -> Result<(), String> {
     let bin = find_claude().ok_or("Claude Code is not installed yet.")?;
     let mut child = claude_cmd(&bin).args(["auth", "login", "--claudeai"])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|e| e.to_string())?;
+        .spawn().map_err(|e| start_error(&e))?;
     for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
         let app = app.clone();
         std::thread::spawn(move || {
@@ -130,7 +192,11 @@ pub fn nova_login(app: AppHandle) -> Result<(), String> {
             }
         });
     }
-    std::thread::spawn(move || { let _ = child.wait(); });
+    let done = app.clone();
+    std::thread::spawn(move || {
+        let code = child.wait().ok().and_then(|s| s.code());
+        let _ = done.emit_to("main", "nova-login-done", serde_json::json!({"code": code}));
+    });
     Ok(())
 }
 
@@ -178,6 +244,23 @@ fn extra_rule_ok(p: &str) -> bool {
     !(first.starts_with("python") && words.iter().skip(1).any(|w| w == "-c"))
 }
 
+// The active profile, as the app itself knows it: the exact absolute path (never only the name, since two profiles can share one)
+// and the chat's files relative to that path. The kit follows this path, so it must be the app's own path, not a guess.
+pub(crate) fn folder_facts(root: &Path, thread: &str) -> String {
+    let abs = root.to_string_lossy();
+    let name = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    format!(
+        "The user's personal Vantage folder is exactly `{abs}` (its name is \"{name}\"; always use this full path, because another profile can have the same name). \
+This chat is saved day by day in `{CHAT_DIR}/{thread}/YYYY-MM-DD.jsonl` relative to that folder (full path `{abs}/{CHAT_DIR}/{thread}/YYYY-MM-DD.jsonl`); \
+read older days there when the user refers to something you do not see."
+    )
+}
+// Guidance in the prompt, not enforcement: the tool settings above and the app's own checks are what limit a session.
+// Ordinary work in the user's folder needs no question; installs and system changes need a clear yes for that exact item.
+pub(crate) const WORK_RULES: &str = "Work rules (guidance for you): ordinary work inside the user's Vantage folder, such as reading, writing, converting files, running the kit's scripts and diagnosing a problem, needs no question. \
+Installing a package or program, or changing this computer in any other way, needs the user's clear yes for that exact item in this chat; a general request, a system-check button or an earlier chat is not that yes. \
+When the user asks you to fix something, diagnose first and report what is missing; install only after a separate clear yes. If the user declines an install, do not install it and say what it would take. \
+Never use sudo. Ask before deleting something the user made.";
 // The one place that decides how Vantage starts Claude Code, for chat replies and for the scheduled Morning Report.
 pub(crate) fn cli_command(bin: &Path, work: &Path, root: &Path, note: &str, model: &str, extra_allowed: &[String]) -> Command {
     let _ = root;
@@ -222,16 +305,15 @@ pub fn nova_send(app: AppHandle, root: String, thread: String, session: String, 
     let mut guard = RUNS.lock().unwrap();
     let runs = guard.get_or_insert_with(HashMap::new);
     if runs.contains_key(&thread) { return Err("Still answering in this chat.".into()); }
-    let user = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let facts = folder_facts(&root, &thread);
     let sp = script_dir_hint(&work_dir(&root), &root);
     let mut note = format!(
         "You are talking to the user in a chat inside the Vantage desktop app (not claude.ai). The app has four chats in a corner dock, like a messenger, plus the user's own chats with Nova: \
-Nova (manager / assistant), Raka (profile), the Lamaran group (job search and applications) and Laras (interview practice). The user's \
-personal Vantage folder is \"{user}\". This chat is saved day by day in {user}/{CHAT_DIR}/{thread}/YYYY-MM-DD.jsonl; read older days there \
-when the user refers to something you do not see. Keep status.md up to date as the SOPs say, because later sessions rely on it. Keep chat \
-replies short (two or three sentences, six at most when it matters): results are files, so name the file instead of repeating its content. You have a full shell: run python, install the packages a script needs, convert files and chain commands freely. The kit's scripts are in `{sp}` (relative to your working folder); \
+Nova (manager / assistant), Raka (profile), the Lamaran group (job search and applications) and Laras (interview practice). {facts} \
+Keep status.md up to date as the SOPs say, because later sessions rely on it. Keep chat \
+replies short (two or three sentences, six at most when it matters): results are files, so name the file instead of repeating its content. You have a full shell and can run python, convert files and chain commands for the user's work. The kit's scripts are in `{sp}` (relative to your working folder); \
 use one when it fits and write your own helper when none does. You may read files anywhere on this computer when the user points to them. Do the work instead of explaining why it cannot be done. \
-Two limits only: ask before deleting something the user made, and never use sudo. The user's facts live in ONE file, 01_user_documents/raw_facts_about_you.md: \
+{WORK_RULES} The user's facts live in ONE file, 01_user_documents/raw_facts_about_you.md: \
 when asked to check or change raw facts, open and edit that file, not the about-item files or the project folders in materials/."
     );
     if !context.trim().is_empty() {
@@ -268,7 +350,7 @@ when asked to check or change raw facts, open and edit that file, not the about-
         cmd.args(["--resume", &session]);
     }
     // The message goes in on stdin, so nothing the user types can be read as a command-line option.
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| start_error(&e))?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
         stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
@@ -340,6 +422,32 @@ pub fn nova_stop(thread: String) -> Result<(), String> {
 // Chat ids, agent names and model aliases: short lowercase words only (they end up in paths and arguments).
 fn chat_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= 20 && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+// What a finished Claude Code run says at its end (its last "result" line): the error text, and the tools it was NOT allowed to use.
+// Only tool NAMES are kept. The command, the path and the tool input are never read, so this summary is safe to show and to store.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct StreamEnd { pub error: String, pub denied: Vec<String> }
+
+pub(crate) fn read_stream_end(lines: impl BufRead) -> StreamEnd {
+    let mut end = StreamEnd::default();
+    for line in lines.lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        if v["type"] != "result" { continue; }
+        if v["is_error"] == true { end.error = v["result"].as_str().unwrap_or("").to_string(); }
+        for d in v["permission_denials"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            if let Some(name) = d["tool_name"].as_str().and_then(safe_tool_name) {
+                if !end.denied.contains(&name) { end.denied.push(name); }
+            }
+        }
+    }
+    end
+}
+
+// A tool name as Claude Code writes it ("Bash", "WebFetch", "mcp__server__tool"). Anything else is dropped.
+pub(crate) fn safe_tool_name(n: &str) -> Option<String> {
+    let ok = !n.is_empty() && n.len() <= 60 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    ok.then(|| n.to_string())
 }
 
 // Tauri command: run one of the kit's own scripts (by name, from <user>/--settings/scripts) and return its stdout.
@@ -616,6 +724,131 @@ pub async fn nova_inbox_apply(root: String) -> Result<Tidy, String> {
         let _ = std::fs::rename(&plan_path, plan_path.with_extension("applied.json"));
         Ok(out)
     }).await.map_err(|e| e.to_string())?
+}
+
+// Fixture tests: fake `claude` scripts in a temp folder (no real Claude account, no user data), and the real stream parser.
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use std::{fs, io::Cursor};
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vantage_cli_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    #[cfg(unix)]
+    fn script(name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir(name).join("claude");
+        fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+    #[cfg(unix)]
+    const READY: &str = "case \"$1\" in --version) echo '2.1.0 (Claude Code)';; auth) echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"pro\"}';; esac";
+
+    #[test]
+    #[cfg(unix)]
+    fn a_status_probe_times_out_even_when_a_descendant_holds_stdout_open() {
+        let p = script("inherited_stdout", "sleep 2 & echo ready");
+        let start = std::time::Instant::now();
+        assert_eq!(bounded(&mut Command::new(p), Duration::from_millis(200)), Probe::Timeout);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn no_file_means_missing() {
+        let s = connection(None, CHECK_LIMIT);
+        assert_eq!((s.state.as_str(), s.installed, s.logged_in), ("missing", false, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signed_in_claude_is_ready_and_reports_its_version() {
+        let s = connection(Some(&script("ready", READY)), CHECK_LIMIT);
+        assert_eq!((s.state.as_str(), s.installed, s.logged_in, s.version.as_str(), s.method.as_str()), ("ready", true, true, "2.1.0 (Claude Code)", "claude.ai"));
+        assert!(s.detail.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_that_is_not_signed_in_says_so() {
+        let body = "case \"$1\" in --version) echo 2.1.0;; auth) echo '{\"loggedIn\":false}'; exit 1;; esac";
+        let s = connection(Some(&script("loggedout", body)), CHECK_LIMIT);
+        assert_eq!((s.state.as_str(), s.installed, s.logged_in), ("not_logged_in", true, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_this_computer_will_not_run_is_blocked_not_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = script("blocked", READY);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        let s = connection(Some(&p), CHECK_LIMIT);
+        assert_eq!((s.state.as_str(), s.installed, s.logged_in), ("blocked", true, false), "{s:?}");
+        assert!(s.detail.contains("does not allow") || s.detail.contains("could not be started"), "{}", s.detail);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_answer_is_a_failed_check_not_a_sign_out() {
+        let body = "case \"$1\" in --version) echo 2.1.0;; auth) echo 'oops, not json';; esac";
+        let s = connection(Some(&script("garbage", body)), CHECK_LIMIT);
+        assert_eq!((s.state.as_str(), s.logged_in), ("check_failed", false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_check_that_hangs_is_stopped_and_reported_as_failed() {
+        let body = "case \"$1\" in --version) echo 2.1.0;; auth) exec sleep 30;; esac";
+        let t0 = std::time::Instant::now();
+        let s = connection(Some(&script("hang", body)), Duration::from_secs(1));
+        assert_eq!(s.state, "check_failed", "{s:?}");
+        assert!(t0.elapsed() < Duration::from_secs(10), "the check must stop at its limit");
+    }
+
+    #[test]
+    fn the_prompt_names_the_exact_active_folder_and_relative_chat_path() {
+        // Two profiles called "Helmi" in different places: each prompt carries its own full path, never only the name.
+        let a = folder_facts(Path::new("/Users/a/Documents/Vantage/Helmi"), "raka");
+        let b = folder_facts(Path::new("/Users/a/Desktop/Helmi"), "raka");
+        assert!(a.contains("exactly `/Users/a/Documents/Vantage/Helmi`") && b.contains("exactly `/Users/a/Desktop/Helmi`"), "{a} / {b}");
+        assert!(a.contains("`01_user_documents/--usersettings/nova_chat/raka/YYYY-MM-DD.jsonl` relative to that folder"), "{a}");
+        assert!(a.contains("(full path `/Users/a/Documents/Vantage/Helmi/01_user_documents/--usersettings/nova_chat/raka/YYYY-MM-DD.jsonl`)"), "{a}");
+        assert!(!a.contains("{") && !a.contains("\"Helmi/"), "no bare name-prefixed path: {a}");
+    }
+    #[test]
+    fn a_denied_tool_is_remembered_by_name_only() {
+        let stream = r#"{"type":"assistant","message":{"content":[]}}
+{"type":"result","subtype":"success","is_error":false,"result":"done","permission_denials":[{"tool_name":"WebFetch","tool_use_id":"t1","tool_input":{"url":"https://example.invalid/secret?token=abc"}},{"tool_name":"Bash","tool_use_id":"t2","tool_input":{"command":"rm -rf /Users/x/secret"}},{"tool_name":"Bash","tool_use_id":"t3","tool_input":{"command":"ls"}},{"tool_name":"Bad Name;rm","tool_input":{}}]}"#;
+        let end = read_stream_end(Cursor::new(stream));
+        assert_eq!(end.denied, vec!["WebFetch".to_string(), "Bash".to_string()], "names once each, unsafe names dropped");
+        assert!(end.error.is_empty(), "a finished report is not an error");
+        let all = format!("{end:?}");
+        assert!(!all.contains("secret") && !all.contains("token") && !all.contains("rm -rf"), "no command, path or input may leak: {all}");
+    }
+
+    #[test]
+    fn a_failed_run_keeps_its_error_text_and_its_denials() {
+        let stream = r#"{"type":"result","is_error":true,"result":"Reached the maximum budget","permission_denials":[{"tool_name":"Bash"}]}"#;
+        let end = read_stream_end(Cursor::new(stream));
+        assert_eq!(end.error, "Reached the maximum budget");
+        assert_eq!(end.denied, vec!["Bash".to_string()]);
+    }
+    #[test]
+    fn a_report_that_still_succeeds_keeps_no_error_when_an_optional_action_was_refused() {
+        // Fixture stream: the optional web fetch was refused, but the run finished normally (no is_error).
+        let stream = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"WebFetch","input":{"url":"https://example.invalid/x?token=secret"}}]}}"#, "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"Report written.","permission_denials":[{"tool_name":"WebFetch","tool_use_id":"t1","tool_input":{"url":"https://example.invalid/x?token=secret"}}]}"#, "\n"
+        );
+        let end = read_stream_end(Cursor::new(stream));
+        assert!(end.error.is_empty(), "{}", end.error);
+        assert_eq!(end.denied, vec!["WebFetch".to_string()]);
+        assert!(!end.denied.join(" ").contains("secret"));
+    }
 }
 
 #[cfg(test)]

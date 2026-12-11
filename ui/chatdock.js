@@ -75,7 +75,8 @@ async function dockRefresh(id, focusId){
 function dockRender(focusId){
   const el = $("dock");
   if (!el) return;
-  const show = !!folder && state.view !== "nova" && state.data && state.data.ok;
+  // Without a signed-in Nova the floating window stays on the Dashboard only (where setup is): it must not cover other pages' work (Applications, Inbox).
+  const show = !!folder && state.view !== "nova" && state.data && state.data.ok && (dockReady() || state.view === "dash");
   const embeds = [...document.querySelectorAll(".nembed[data-embed]")];
   if (!show && !embeds.length){ el.hidden = true; el.innerHTML = ""; return; }
   const keep = dockKeep();
