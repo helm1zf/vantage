@@ -195,7 +195,7 @@ function endTour(){
   if (!tour) return;
   if (tour.mode !== "lang") savePref("tour", true);
   tour = null; $("tour").hidden = true; if ($("drawer") && !$("drawer").hidden) closeApp();
-  if (state.novaAfterTour){ state.novaAfterTour = false; dockOpen("nova"); }   // a new user meets Nova after the tutorial, not under it
+  if (state.novaAfterTour) novaOpenIfReady();   // a new user meets Nova after the tutorial, not under it (only when signed in)
 }
 function drawTour(){
   const card = $("tourCard"), ring = $("tourRing"); card.classList.remove("busy");

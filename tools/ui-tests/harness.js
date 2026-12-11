@@ -23,7 +23,8 @@ exports.launch = async function(opts={}){
       case 'scan': {const d=JSON.parse(JSON.stringify(MOCK)); d.reports=reps; if(o.inbox) d.inbox=o.inbox; if(o.scan) Object.assign(d,o.scan); const by=window.__extra&&window.__extra.scanByPath; if(by&&args&&by[args.path]) Object.assign(d,by[args.path]); return d;}
       case 'nova_status': return (window.__extra&&window.__extra.nova_status)||{installed:true,logged_in:true};
       case 'prefs_get': return window.__prefs; case 'prefs_set': window.__prefs[args.key]=args.value; return null;
-      case 'nova_chat_load': return (logs[args.chat]||[]).slice(); case 'nova_quick': return {result:'WORK'}; case 'nova_send': return null;
+      case 'nova_chat_load': return (logs[args.chat]||[]).slice(); case 'nova_quick': return {result:'WORK'};
+      case 'nova_send': { const v=window.__extra.nova_send; if(v&&v.__throw) throw v.__throw; return v??null; }
       case 'master_cv': { const v=window.__extra&&window.__extra.master_cv; if(v&&v.__throw) throw v.__throw; return v||{files:[],cv_modified:0,raw_facts_modified:0}; } case 'skill_gaps': { const v=window.__extra&&window.__extra.skill_gaps; if(v&&v.__throw) throw v.__throw; return v||MOCK_GAPS; } case 'dir_files': return (window.__extra&&window.__extra.dir_files)||[];
       case 'search_settings_get': return window.__search||{kata_kunci:['Werkstudent SAP'],orte:['Hamburg'],vertragsarten:['Werkstudent'],ambang_skor:80,max_pro_bericht:5};
       case 'search_settings_set': window.__search=JSON.parse(JSON.stringify(args.settings)); return null;   // what was saved is what is read back, like the real file

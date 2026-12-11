@@ -200,7 +200,7 @@ function attention(d){
   if (ib) items.push({p:4, key:`inbox:${ib}`, html:`<b>${ib} ${ib === 1 ? "file" : "files"}</b> waiting in your Inbox`, attr:go("inbox")});
   const todo = (d.mat_items || []).filter(it => it.kupas === "todo" || it.kupas === "partly");
   if (todo.length) items.push({p:4, key:`kupas:${todo.map(it => it.name + it.kupas).join(",")}`,
-    html:`<b>${todo.length} ${todo.length === 1 ? "material" : "materials"}</b> not fully discussed yet <span class="link">Ask Raka →</span>`, attr:`data-chat="raka" data-say="${esc(say("kupas"))}"`});
+    html:`<b>${todo.length} ${todo.length === 1 ? "material" : "materials"}</b> not fully discussed yet <span class="link">Ask Raka →</span>`, attr:`data-chat="raka" data-send="1" data-say="${esc(say("kupas"))}"`});
   const latest = (d.reports || [])[0];
   unanswered(latest, d).forEach(r => items.push({p:3, key:`unans:${latest.date}:${r.perusahaan}`,
     html:`<b>${esc(r.perusahaan)}</b> (${r.skor}) from the ${esc(fmtDue(latest.date))} report: not answered yet`, attr:go("laporan")}));
@@ -237,10 +237,24 @@ function funnelHero(apps){
 }
 
 // The one thing to do now, as the one accent button of the first screen (it opens the chat that does that step; the user types the first words).
+// Safe at first paint: app.js runs before nova.js and chatdock.js have loaded, so check for them first.
+function heroReady(){ return typeof dockReady === "function" ? dockReady() : !!(typeof nova !== "undefined" && nova.cli && nova.cli.installed && nova.cli.logged_in); }
 function heroAct(n){
   const [chat, label] = [["nova", ft("Say hi to Nova", "Nova begrüßen", "Sapa Nova")], ["raka", ft("Talk to Raka about your background", "Mit Raka über deinen Hintergrund sprechen", "Ngobrol dengan Raka soal latar belakangmu")],
     ["lamaran", ft("Check a job posting", "Eine Stelle prüfen lassen", "Cek sebuah lowongan")], ["laras", ft("Practise with Laras", "Mit Laras üben", "Latihan dengan Laras")]][Math.min(3, n)];
-  return `<div class="hero-act"><button class="btn primary" data-chat="${chat}" data-draft="1" data-say="">${label}</button></div>`;
+  // The first step is written out and shown in the box: the user reads it and presses Send (nothing is sent by itself).
+  const first = n === 0 && heroReady() ? ft("Hi Nova, I just set up Vantage. What should I do first?", "Hallo Nova, ich habe Vantage gerade eingerichtet. Was soll ich als Erstes tun?", "Hai Nova, aku baru selesai menyiapkan Vantage. Apa yang sebaiknya aku lakukan dulu?") : "";
+  // Not signed in yet: the first step is the sign-in itself, shown in the Nova window (no draft to send).
+  const signIn = n === 0 && !heroReady();
+  return `<div class="hero-act"><button class="btn primary" data-chat="${chat}" data-draft="1" data-say="${esc(first)}">${signIn ? ft("Sign in to Nova", "Bei Nova anmelden", "Masuk ke Nova") : label}</button></div>`;
+}
+function refreshDashboardNovaStep(){
+  if (state.view !== "dash") return;
+  const step = document.querySelector('.hero-act [data-chat="nova"]');
+  if (!step || !!step.dataset.say === heroReady()) return;
+  const focused = document.activeElement === step;
+  step.parentElement.outerHTML = heroAct(0);
+  if (focused) document.querySelector('.hero-act [data-chat="nova"]')?.focus();
 }
 // Hero: the onboarding stepper while setup is incomplete (afterwards the number strip below takes its place).
 function hero(d, apps, p){
@@ -1102,7 +1116,7 @@ function reportV2(rep, d){
     : `<div class="rsearch"><div class="cap">How ${esc(who)} searched</div>
         <div class="rsg"><div><i>Keywords</i>${chips(c.kata_kunci, "kw") || "–"}</div><div><i>Locations</i>${chips(c.lokasi) || "–"}</div><div><i>Filters</i>${chips(c.filter) || "–"}</div>
         <div><i>Sources</i>${chips(c.sumber) || "–"}<div class="rfail">Could not check: ${(c.gagal || []).length ? `<b>${esc(c.gagal.join(" · "))}</b>` : "none, all sources worked"}</div></div></div>
-        <div class="rsfoot"><span class="muted">Search looks wrong?</span><button class="btn" data-chat="lamaran" data-draft="1" data-say="${esc(say("search"))}">Change search</button></div></div>` +
+        <div class="rsfoot"><span class="muted">Search looks wrong?</span><button class="btn" id="btnRsChange">Change search</button></div></div>` +
       sec("Gap pattern this week", gaps + ((x.pola_gap || []).length ? `<button class="btn" data-chat="lamaran" data-send="1" data-agent="arga" data-say="${esc(say("study"))}">Study plan</button>` : "")) + sec("Market note", market);
   return `<div class="rv2">
     <div class="rhead"><div><div class="cap">From ${esc(who)}${x.run != null ? " · run " + esc(x.run) : ""}${x.status === "terpotong" ? ' · <b class="warn-t">incomplete</b>' : ""}</div><h2>${esc(t ? new Date(day + "T00:00:00").toLocaleDateString(LOC(), {weekday:"long", day:"numeric", month:"long", year:"numeric"}) : day)}</h2></div>
@@ -1143,7 +1157,7 @@ function drawSched(){
   if (!s){ el.innerHTML = ""; return; }
   if (s.unreadable){ el.innerHTML = `<span class="muted">${ft("Could not read the state of the daily search.", "Der Stand der täglichen Suche ließ sich nicht lesen.", "Status pencarian harian tidak bisa dibaca.")}</span> <button class="btn" data-act="sched-retry">${ft("Check again", "Erneut prüfen", "Periksa lagi")}</button>`; return; }
   if (!s.supported){ el.innerHTML = `<span class="muted">${ft("A daily search needs macOS or Windows.", "Die tägliche Suche braucht macOS oder Windows.", "Pencarian harian butuh macOS atau Windows.")}</span>`; return; }
-  const time = s.time || (prefs.sched && prefs.sched.time) || "07:00";
+  const time = (!s.registered && SCHED_TIME) || s.time || (prefs.sched && prefs.sched.time) || "07:00";
   let st;
   if (!s.registered) st = ft("Off. Turn it on and Vantage searches by itself every day, even when it is closed.", "Aus. Schalte es ein, und Vantage sucht jeden Tag von selbst, auch wenn es geschlossen ist.", "Mati. Nyalakan dan Vantage mencari sendiri tiap hari, bahkan saat tertutup.");
   else {
@@ -1151,12 +1165,26 @@ function drawSched(){
     if (s.last_end && s.last_ok) st += " · " + ft("Last: ", "Zuletzt: ", "Terakhir: ") + esc(schedWhen(s.last_end));
     if (s.last_end && !s.last_ok) st += ` · <b class="warn-t">${ft("Last run failed: ", "Letzter Lauf fehlgeschlagen: ", "Terakhir gagal: ")}${esc(s.last_error || "")}</b> <button class="btn" data-act="retry">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>`;
   }
-  el.innerHTML = `<button class="sw${s.registered ? " on" : ""}" role="switch" aria-checked="${!!s.registered}" aria-label="${ft("Daily search", "Tägliche Suche", "Pencarian harian")}"></button>
+  const reason = SCHED_REASON || s.reason || (!s.last_end && s.last_error) || "";
+  const canRetry = SCHED_REFUSED ? SCHED_CAN_RETRY : s.can_retry !== false;
+  const refusalLabel = s.registered ? "" : ft("Could not turn the daily search on.", "Die tägliche Suche konnte nicht eingeschaltet werden.", "Pencarian harian tidak bisa dinyalakan.");
+  const why = SCHED_REFUSED || reason ? `<div class="warn-t">${esc([refusalLabel, reason].filter(Boolean).join(" "))}${canRetry ? ` <button class="btn" data-act="sched-on">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>` : ""}</div>` : "";
+  el.innerHTML = why + `<button class="sw${s.registered ? " on" : ""}" role="switch" aria-checked="${!!s.registered}" aria-label="${ft("Daily search", "Tägliche Suche", "Pencarian harian")}"></button>
     <b>${ft("Search every day at", "Täglich suchen um", "Cari tiap hari pukul")}</b><input type="time" id="schT" value="${esc(time)}"><span class="muted">${st}</span>`;
 }
+// The switch is on only when the OS confirmed the task (registered). The OS may refuse: then the reason and Try again show, nothing is saved as on.
+// The refusal keeps its own reason, retry flag and time from the sched_set reply: the next sched_status may not repeat them.
+let SCHED_REFUSED = false, SCHED_REASON = "", SCHED_CAN_RETRY = false, SCHED_TIME = "";
 async function schedSet(on, time){
-  try { SCHED = await invoke("sched_set", {root: folder, on, time}) || SCHED; savePref("sched", {on, time}); }
-  catch (e) { toast(String(e)); }
+  try {
+    const r = await invoke("sched_set", {root: folder, on, time});
+    if (r) SCHED = r;
+    SCHED_REFUSED = !!(on && r && (!r.registered || r.reason));
+    SCHED_REASON = SCHED_REFUSED ? String(r.reason || "") : "";
+    SCHED_CAN_RETRY = SCHED_REFUSED && r.can_retry !== false;
+    SCHED_TIME = SCHED_REFUSED ? (!r.registered && r.time) || time : "";
+    savePref("sched", {on: !!(SCHED && SCHED.registered), time: SCHED && SCHED.registered && SCHED.time ? SCHED.time : time});
+  } catch (e){ SCHED_REFUSED = true; SCHED_REASON = String(e || ""); SCHED_CAN_RETRY = !!on; SCHED_TIME = on ? time : ""; }
   await loadSched();
 }
 function laporanPage(d){
@@ -1376,32 +1404,69 @@ function lpSet(v){ try { v ? localStorage.setItem(RUN_KEY(), JSON.stringify(v)) 
 let lpTimer = null;
 function lpWatch(reps){
   const r = lpGet(); if (!r) return;
-  if (repSig(reps) !== r.sig){ lpSet(null); clearInterval(lpTimer); lpTimer = null; state.rep = 0; toast("New Morning Report is ready"); return; }
+  if (repSig(reps) !== r.sig){ lpSet(null); clearInterval(lpTimer); lpTimer = null; state.rep = 0; state.lpErr = ""; toast("New Morning Report is ready"); return; }
   if (Date.now() - r.at > 20 * 60 * 1000){ lpSet(null); clearInterval(lpTimer); lpTimer = null; state.lpLate = true; lpShowRun(); return; }
   if (!lpTimer) lpTimer = setInterval(() => refresh(), 15000);
 }
-// Shows the run state: searching (spinner + Stop waiting), timed out (message, Run is available again) or nothing.
+// Shows the run state: starting or waiting for sign-in (spinner + Stop waiting), searching (spinner + Stop waiting), failed (reason + Try again), timed out (message + Try again) or nothing.
 function lpShowRun(){
   const r = lpGet(), el = $("lpRun"), b = $("btnLpRun"); if (!el || !b) return;
   b.disabled = !!r;
-  el.classList.toggle("late", !r && !!state.lpLate);
-  if (r){
+  el.classList.toggle("late", !r && (!!state.lpLate || !!state.lpErr));
+  if (r && r.phase === "login"){
     el.hidden = false;
-    el.innerHTML = `<i class="spin"></i><span class="lp-rt" title="Press Enter in the chat if you have not yet.">Searching… since ${new Date(r.at).toLocaleTimeString(LOC(), {hour:"2-digit", minute:"2-digit"})}</span><button class="linkbtn" id="btnLpCancel">Stop waiting</button>`;
+    el.innerHTML = `<span class="lp-rt">${trText("Waiting for sign-in. The search starts after you sign in.")}</span><button class="btn" id="btnLpSignIn">${trText(novaCanSignIn() ? "Sign in to Nova" : "Connect Claude")}</button><button class="linkbtn" id="btnLpCancel">${trText("Stop waiting")}</button>`;
+  } else if (r && r.phase === "done"){   // Sinta answered; the report appears when the list changes (lpWatch)
+    el.hidden = false;
+    el.innerHTML = `<span class="lp-rt">Sinta has finished. Waiting for the new report…</span><button class="linkbtn" id="btnLpCancel">Stop waiting</button>`;
+  } else if (r){
+    el.hidden = false;
+    const since = new Date(r.at).toLocaleTimeString(LOC(), {hour:"2-digit", minute:"2-digit"});
+    const text = r.phase === "searching" ? `Searching… since ${since}` : `Starting… since ${since}`;
+    el.innerHTML = `<i class="spin"></i><span class="lp-rt" title="Press Enter in the chat if you have not yet.">${text}</span><button class="linkbtn" id="btnLpCancel">Stop waiting</button>`;
+  } else if (state.lpErr){
+    el.hidden = false;
+    el.innerHTML = `<span class="lp-rt">${esc(trText("Search failed")) + ": " + esc(trText(state.lpErr))}</span><button class="linkbtn" id="btnLpRetry">${esc(trText("Try again"))}</button>`;
   } else if (state.lpLate){
     el.hidden = false;
     el.innerHTML = `<span class="lp-rt" title="Check the Applications chat, then run it again.">No report arrived within 20 minutes. Try again.</span>`;
   } else { el.hidden = true; el.innerHTML = ""; }
 }
-function lpStop(){ lpSet(null); clearInterval(lpTimer); lpTimer = null; state.lpLate = false; lpShowRun(); }
+// Stop waiting: the page stops watching, and a report run that is still going is stopped too (without an error message).
+function lpStop(){
+  const st = novaSt("lamaran"), r = st && st.run;
+  if (r && r.hooks){ r.hooks = null; invoke("nova_stop", {thread:"lamaran"}).catch(() => {}); }
+  lpSet(null); clearInterval(lpTimer); lpTimer = null; state.lpLate = false; state.lpErr = ""; lpShowRun();
+}
 async function runReport(){
   const x = await getSearch();
   if (!arr(x.kata_kunci).length){ openSearchSettings(); toast("Add at least one keyword first."); return; }
   const reps = repsOf(state.data || {});
-  state.lpLate = false;
-  lpSet({at: Date.now(), sig: repSig(reps)});
+  state.lpLate = false; state.lpErr = "";
+  lpSet({at: Date.now(), sig: repSig(reps), phase: "starting"});   // "Searching" only once Sinta has really started (lpPhase "searching")
   lpShowRun(); lpWatch(reps);
-  sendNow(say("runreport"), "lamaran", "sinta");   // Sinta runs the whole morning report herself (search, then Arga), no Nova in between
+  startReportChat();
+}
+// Sinta runs the whole morning report herself (search, then Arga), no Nova in between. The three callbacks say what really happened:
+// started (Claude opened Sinta's session), needLogin (the report waits and starts once signed in), or an error (the page frees up and offers Try again).
+function startReportChat(){
+  sendNow(say("runreport"), "lamaran", "sinta", {
+    onStart: () => lpPhase("searching"),
+    onEnd: (m) => { if (m && m.needLogin) lpPhase("login"); else if (m && m.error) lpFail(m.error); else lpPhase("done"); }
+  });
+}
+function lpPhase(phase){ const r = lpGet(); if (!r) return; r.phase = phase; lpSet(r); lpShowRun(); }
+// The search could not run: the Find button is free again and the reason is shown with Try again.
+function lpFail(err){
+  lpSet(null); clearInterval(lpTimer); lpTimer = null; state.lpLate = false; state.lpErr = String(err || "");
+  lpShowRun();
+}
+// Signed in while the report waited: start it once. The phase changes before the send, so a second sign-in signal cannot send it twice.
+function lpResume(){
+  const r = lpGet();
+  if (!r || r.phase !== "login" || !nova.cli || !nova.cli.logged_in) return;
+  r.phase = "starting"; lpSet(r); lpShowRun();
+  startReportChat();
 }
 const fmtSize = (kb, dir) => dir ? "folder" : kb >= 1048576 ? (kb / 1048576).toFixed(1) + " GB" : kb >= 1024 ? (kb / 1024).toFixed(1) + " MB" : Math.max(1, kb) + " KB";
 const fmtTime = (s) => s ? new Date(s * 1000).toLocaleString(LOC(), {day:"2-digit", month:"short", hour:"2-digit", minute:"2-digit"}) : "";
@@ -1443,7 +1508,9 @@ function drawLastTidy(){
   if (dups.length) parts.push(dups.length + " " + ft("already there (to Trash)", "schon vorhanden (im Papierkorb)", "sudah ada (ke Trash)"));
   if (trashed.length) parts.push(trashed.length + " " + ft("to Trash", "im Papierkorb", "ke Trash"));
   if (skipped.length) parts.push(skipped.length + " " + ft("skipped", "übersprungen", "dilewati"));
-  const li = (s) => `<div>· ${esc(s)}</div>`;
+  const names = moved.map(([a]) => a).concat(dups.map(([a]) => a), trashed, skipped.map(([a]) => a));
+  if (names.length === 1) parts.push(names[0].length > 40 ? names[0].slice(0, 37) + "…" : names[0]);   // one change: its name in the summary, the full text in the details
+  const li = (s) => `<div class="lt-li">· ${esc(s)}</div>`;
   const body = moved.map(([a, b]) => li(a + " → " + short(b))).concat(
     dups.map(([a, b]) => li(a + ": " + ft("the same file is already at ", "dieselbe Datei liegt schon in ", "file yang sama sudah ada di ") + short(b))),
     trashed.map(a => li(a + " → Trash")), skipped.map(([a, why]) => li(a + ": " + why))).join("");
@@ -1559,6 +1626,7 @@ function friendlyError(e){
   const m = String((e && e.message) || e || "");
   if (/could not resolve host|failed to connect|timed out|timeout|network is unreachable|certificate|curl: \(\d+\)/i.test(m)) return ft("No internet connection, or the site is blocked. Check your connection and try again.", "Keine Internetverbindung oder die Seite ist gesperrt. Prüfe deine Verbindung und versuche es erneut.", "Tidak ada koneksi internet, atau situsnya diblokir. Periksa koneksimu lalu coba lagi.");
   if (/no space left|os error 28|disk full|not enough space/i.test(m)) return ft("There is not enough free space on the disk. Free up some space (about 50 MB) and try again.", "Auf dem Datenträger ist nicht genug Platz frei. Schaffe etwa 50 MB Platz und versuche es erneut.", "Ruang di disk tidak cukup. Kosongkan sekitar 50 MB lalu coba lagi.");
+  if (/operation not permitted|os error 1\b|\bEPERM\b/i.test(m)) return ft("macOS blocked Vantage from this folder. Allow Vantage to access it in System Settings, under Privacy & Security, then try again, or choose another folder.", "macOS hat Vantage den Zugriff auf diesen Ordner verweigert. Erlaube Vantage den Zugriff unter Systemeinstellungen, Datenschutz & Sicherheit, und versuche es erneut, oder wähle einen anderen Ordner.", "macOS memblokir Vantage dari folder ini. Izinkan Vantage mengakses folder itu di Pengaturan Sistem, Privasi & Keamanan, lalu coba lagi, atau pilih folder lain.");
   if (/permission denied|access is denied|os error 13|os error 5\b|read-only file system|os error 30/i.test(m)) return ft("Vantage is not allowed to write in that folder. Choose another folder, for example one in your home folder.", "Vantage darf in diesem Ordner nicht schreiben. Wähle einen anderen Ordner, zum Beispiel in deinem Benutzerordner.", "Vantage tidak boleh menulis di folder itu. Pilih folder lain, misalnya di folder utamamu.");
   return m;
 }
@@ -1579,12 +1647,22 @@ async function setupNew(dir, o = {}){
     useFolder(u);
     if (!o.quiet){ toast(trText("Your Vantage folder is ready. Say hi to Nova to get started.")); novaAfterTour(); }
     return u;
-  } catch (e){ toast(friendlyError(e)); }
+  } catch (e){
+    // Nothing was created: say why and offer the same step again (a denied prompt is simply retried, nothing is lost).
+    const again = await dialog({title: trText("The folder was not created"), text: friendlyError(e), ok: trText("Try again"), no: trText("Close")});
+    if (again) return setupNew(dir, o);
+  }
 }
 // The tutorial starts by itself for a new user: Nova opens when it ends, not underneath it.
 function novaAfterTour(){
   state.novaAfterTour = true;
-  setTimeout(() => { if (state.novaAfterTour && (typeof tour === "undefined" || !tour)){ state.novaAfterTour = false; dockOpen("nova"); } }, 2500);
+  setTimeout(() => { if (state.novaAfterTour && (typeof tour === "undefined" || !tour)) novaOpenIfReady(); }, 2500);
+}
+// Nova opens by itself after the tutorial only when it is signed in. Otherwise the Dashboard shows "Sign in to Nova" (no window over the page).
+async function novaOpenIfReady(){
+  state.novaAfterTour = false;
+  let s = nova.cli; if (!s || !s.logged_in){ try { s = await invoke("nova_status"); nova.cli = s; } catch {} }
+  if (s && s.logged_in) dockOpen("nova");
 }
 async function openChosen(p){
   let i = null;
@@ -1830,18 +1908,20 @@ document.addEventListener("click", (e) => {
 // A request from a button (Update Master CV, Prepare interview, Morning report, …): open the Nova tab on the chat that
 // does that work with the request ready in its input. Nothing is sent until the user presses Send.
 // Like sendToClaude, but the message goes out at once (buttons that are a clear request in themselves).
-async function sendNow(text, chat, agent){
-  if (!invoke){ toast("Available only in the Vantage application"); return; }
+async function sendNow(text, chat, agent, hooks){
+  if (!invoke){ toast("Available only in the Vantage application"); return novaHook(hooks, "onEnd", {error: "Available only in the Vantage application"}); }
   const id = chat || "nova";
   if (!nova.cli || !nova.cli.logged_in){ try { nova.cli = await invoke("nova_status"); } catch {} }
   dockOpen(id);   // not connected yet: the chat window shows how to install Claude Code or sign in
-  if (!nova.cli || !nova.cli.logged_in) return;
-  novaSend(text, agent ? {chat:id, agent} : {chat:id});   // agent: straight to that member, Nova is not asked first
+  if (!nova.cli || !nova.cli.logged_in) return novaHook(hooks, "onEnd", {needLogin: true});
+  const o = agent ? {chat:id, agent} : {chat:id};
+  if (hooks) o.hooks = hooks;
+  novaSend(text, o);   // agent: straight to that member, Nova is not asked first
 }
 function sendToClaude(text, chat){
   if (!invoke){ toast("Available only in the Vantage application"); return; }
   dockOpen(chat || "nova", text);
-  toast("Message ready. Press Send.");
+  if (text) toast("Message ready. Press Send.");   // the sign-in button has no text: the window shows the sign-in itself
 }
 
 // Opens a view from anywhere. "pipeline" is the Board mode of the Applications tab.
@@ -1881,14 +1961,20 @@ $("view").onclick = (e) => {
   if (skf){ state.skFilter = skf.dataset.skfilter; drawSkills(); return; }
   const skr = e.target.closest("[data-skrow]");
   if (skr && !e.target.closest("button")){ state.skOpen = state.skOpen === skr.dataset.skrow ? null : skr.dataset.skrow; drawSkills(); return; }
-  if (e.target.closest("#btnLpEdit")) return openSearchSettings();
+  if (e.target.closest("#btnLpEdit") || e.target.closest("#btnRsChange")) return openSearchSettings();
   const rtab = e.target.closest("[data-rtab]");
   if (rtab){ state.rtab = rtab.dataset.rtab; render(); return; }
   if (e.target.closest("#lpSched .sw")){ const t = ($("schT") || {}).value || "07:00"; return schedSet(!(SCHED && SCHED.registered), t); }
   if (e.target.closest('#lpSched [data-act="retry"]')) return runReport();
+  if (e.target.closest('#lpSched [data-act="sched-on"]')) return schedSet(true, SCHED_TIME || ($("schT") || {}).value || "07:00");
   if (e.target.closest('#lpSched [data-act="sched-retry"]')) return loadSched();
   if (e.target.closest("#btnLpRun")) return runReport();
   if (e.target.closest("#btnLpCancel")) return lpStop();
+  if (e.target.closest("#btnLpSignIn")){
+    if (novaCanSignIn()) return novaLogin();
+    goView("dash"); return dockOpen("nova");
+  }
+  if (e.target.closest("#btnLpRetry")) return runReport();
   const bc = e.target.closest(".card[data-id]");
   if (bc && !e.target.closest("button") && Date.now() - (state.dragEnd || 0) > 400){ openApp(bc.dataset.id); return; }
   const rr = e.target.closest("[data-reprange]");

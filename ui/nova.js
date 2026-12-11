@@ -106,7 +106,11 @@ async function novaUiLoad(){
 }
 function novaUiSave(){ invoke("prefs_set", {root:folder, key:"nova_ui", value:nova.ui}).catch(() => {}); }
 // Repaint wherever the chat is shown: the full-screen view, or the dock windows and the embedded chats on the pages.
-function novaRefresh(id){ if (state.view === "nova") novaRender(); else if (typeof dockRefresh === "function") dockRefresh(id); }
+function novaRefresh(id){
+  refreshDashboardNovaStep();
+  if (state.view === "nova") novaRender();
+  else if (typeof dockRefresh === "function") dockRefresh(id);
+}
 const novaSt = (id) => nova.chats[id] || (nova.chats[id] = {msgs:null, run:null, unread:false});
 
 // ---- Files in the chat, like a messenger: drop a file ON a chat, paste a picture, or press the paper clip.
@@ -352,9 +356,16 @@ function novaStatus(c){
   return `<span>typing…</span>`;
 }
 
+function novaCanSignIn(){ return !!(nova.cli && nova.cli.installed && !["blocked", "check_failed"].includes(nova.cli.state)); }
 function novaSetup(){
   const c = nova.cli;
   if (!c) return `<section class="panel nsetup"><div class="empty"><i class="spin"></i> Checking Claude Code…</div></section>`;
+  if (["blocked", "check_failed"].includes(c.state)){
+    const message = c.state === "blocked"
+      ? ft("This computer could not start Claude Code.", "Dieser Computer konnte Claude Code nicht starten.", "Komputer ini tidak bisa menjalankan Claude Code.")
+      : ft("Vantage could not check the Claude Code connection.", "Vantage konnte die Verbindung zu Claude Code nicht prüfen.", "Vantage tidak bisa memeriksa koneksi Claude Code.");
+    return `<section class="panel nsetup"><div class="empty"><b>${esc(message)}</b><br><br><button class="btn primary" data-nw="recheck">${esc(trText("Check again"))}</button></div></section>`;
+  }
   if (!c.installed) return `<section class="panel nsetup"><div class="empty"><b>Connect Claude</b><br>Nova runs on Claude Code, Anthropic's official app for your Claude account. Vantage installs it for you with Anthropic's own installer. You do this once.<br><br>` +
     `<button class="btn primary" data-nw="install"${nova.checking ? " disabled" : ""}>${nova.checking ? "Installing…" : "Install Claude Code"}</button></div></section>`;
   return `<section class="panel nsetup"><div class="empty"><b>Sign in to Claude</b><br>Sign in with your Claude account (Pro or Max) on Claude's own page. Vantage never sees your password or your account.<br><br>` +
@@ -493,37 +504,58 @@ function novaBadge(){ if (typeof dockBadge === "function") dockBadge(); }
 
 async function novaCheck(){
   nova.checking = true;
-  try { nova.cli = await invoke("nova_status"); } catch (e){ nova.cli = {installed:false}; toast(String(e)); }
+  try { nova.cli = await invoke("nova_status"); } catch { nova.cli = {installed:false, state:"check_failed"}; }
   nova.checking = false;
   novaRefresh();
+  if (nova.cli && nova.cli.logged_in && typeof lpResume === "function") lpResume();
 }
 
 async function novaInstall(){
   nova.checking = true; novaRefresh();
   try { await invoke("nova_install"); toast("Claude Code is installed."); }
-  catch (e){ const f = friendlyError(e); dialog({title:"Claude Code could not be installed", text:f !== String(e) ? f : String(e).slice(-600), ok:"Close"}); }
+  catch (e){
+    const message = String((e && e.message) || e || "");
+    const f = /permission denied|access is denied|operation not permitted|os error (?:1|5|13|30)\b|read-only file system/i.test(message)
+      ? ft("This computer did not allow the Claude Code installer to run or write its files. Check your system permissions and try installing again.", "Dieser Computer hat das Ausführen oder Schreiben des Claude-Code-Installationsprogramms verweigert. Prüfe die Systemberechtigungen und versuche die Installation erneut.", "Komputer ini tidak mengizinkan pemasang Claude Code berjalan atau menulis berkasnya. Periksa izin sistem lalu coba pasang lagi.")
+      : friendlyError(e);
+    dialog({title:"Claude Code could not be installed", text:f.slice(-600), ok:"Close"});
+  }
   nova.checking = false; nova.cli = null; novaRefresh();
 }
 
 // Claude Code opens Claude's login page in the browser; this page checks every few seconds until it is done.
-let novaLoginPoll = 0;
-async function novaLogin(){
-  nova.login = null;
-  try { await invoke("nova_login"); } catch (e){ return toast(friendlyError(e)); }
-  toast("Claude's sign-in page opens in your browser.");
-  clearInterval(novaLoginPoll);
-  const until = Date.now() + 5 * 60 * 1000;
-  novaLoginPoll = setInterval(async () => {
-    let s = null; try { s = await invoke("nova_status"); } catch {}
-    if ((s && s.logged_in) || Date.now() > until){
-      clearInterval(novaLoginPoll);
-      if (s){ nova.cli = s; novaRefresh(); }
-      if (!(s && s.logged_in)) toast(ft("Not signed in yet. Press Sign in again when you are ready.", "Noch nicht angemeldet. Drücke erneut auf Anmelden, wenn du so weit bist.", "Belum masuk. Tekan Masuk lagi kalau sudah siap."));
-    }
-  }, 3000);
+let novaLoginAttempt = null;
+async function novaCheckLogin(attempt, finished){
+  let s = null;
+  try { s = await invoke("nova_status"); } catch {}
+  if (novaLoginAttempt !== attempt) return;
+  if (!finished && !(s && s.logged_in) && Date.now() <= attempt.until) return;
+  clearInterval(attempt.timer);
+  novaLoginAttempt = null;
+  if (s){ nova.cli = s; novaRefresh(); }
+  if (s && s.logged_in && typeof lpResume === "function") lpResume();
+  if (!(s && s.logged_in)) toast(ft("Not signed in yet. Press Sign in again when you are ready.", "Noch nicht angemeldet. Drücke erneut auf Anmelden, wenn du so weit bist.", "Belum masuk. Tekan Masuk lagi kalau sudah siap."));
 }
+async function novaLogin(){
+  if (novaLoginAttempt) return;
+  nova.login = null;
+  const id = crypto.getRandomValues(new Uint32Array(4)).join("-");
+  const attempt = {id, until:Date.now() + 5 * 60 * 1000, timer:0};
+  novaLoginAttempt = attempt;
+  try { await invoke("nova_login", {attemptId:attempt.id}); } catch (e){
+    if (novaLoginAttempt === attempt){ novaLoginAttempt = null; toast(friendlyError(e)); }
+    return;
+  }
+  if (novaLoginAttempt !== attempt) return;
+  toast("Claude's sign-in page opens in your browser.");
+  attempt.timer = setInterval(() => novaCheckLogin(attempt, false), 3000);
+}
+if (T && T.event) T.event.listen("nova-login-done", e => {
+  if (novaLoginAttempt && e.payload?.attemptId === novaLoginAttempt.id) novaCheckLogin(novaLoginAttempt, true);
+});
 if (T && T.event) T.event.listen("nova-login", (e) => {
-  const url = (String(e.payload || "").match(/https:\/\/\S+/) || [])[0];
+  if (!novaLoginAttempt || e.payload?.attemptId !== novaLoginAttempt.id) return;
+  const url = (String(e.payload.line || "").match(/https:\/\/\S+/) || [])[0];
   if (url){ nova.login = `If no browser opened: [open Claude's sign-in page](${url})`; novaRefresh(); }
 });
 
@@ -532,8 +564,8 @@ const novaLine = (m) => `[${novaDay(m.at)} ${novaTime(m.at)}] ${m.role === "user
 
 // The end of the conversation, for a fresh session (first message of the day, or after a long session).
 // The end of the earlier conversation (without errors and app notes), so a new day or a long pause forgets nothing.
-function novaRecap(msgs){
-  const recent = msgs.slice(-21, -1).filter(m => m.role !== "app" && !m.error);
+function novaRecap(msgs, current){
+  const recent = msgs.filter(m => m !== current).slice(-20).filter(m => m.role !== "app" && !m.error);
   if (!recent.length) return "";
   let t = recent.map(novaLine).join("\n");
   if (t.length > 6000) t = t.slice(-6000);
@@ -561,24 +593,31 @@ async function novaQuick(c, msgs, text){
 // (works from any page); `tidy` marks the Inbox tidy-up.
 async function novaSend(say, opts){
   opts = opts || {};
-  const ta = opts.ta || $("novaText"), text = (say !== undefined ? say : ta ? ta.value : "").trim();
+  const ta = opts.ta || $("novaText"), input = say !== undefined ? say : ta ? ta.value : "";
+  const text = input.trim();
   const c = novaChat(opts.chat || nova.chat), st = novaSt(c.id);
   // files attached in the message box go with a message the user typed (not with a button's request)
   const att = say === undefined ? novaAtt(c.id) : [];
   if (att.some(f => f.busy)){ toast(trText("Still copying your file…")); return; }
   const files = att.map(f => NOVA_ATT_DIR + "/" + f.name);
-  if ((!text && !files.length) || st.run || !folder) return;
+  if (!text && !files.length) return;
+  if (st.run || !folder){ novaHook(opts.hooks, "onEnd", {error: st.run ? "Nova is still busy with another request. Try again when it finishes." : "Choose your Vantage folder first."}); return; }
   await novaLoad();
   // Who answers: a button or a named member goes straight to that member's own session; the rest goes to the chat's own agent (Nova for the group).
   const direct = opts.agent !== undefined ? opts.agent : (c.group ? novaRoute(text) : "");
   const agent = direct || c.agent, skey = c.id + (direct ? "_" + direct : "");
-  const m = {role:"user", text, at:Date.now()};
-  if (files.length) m.files = files;
-  st.msgs.push(m); novaKeep(c.id, m);
+  const previous = say === undefined ? st.failedStart : null;
+  const retry = previous && previous.text === text && JSON.stringify(previous.files || []) === JSON.stringify(files);
+  const m = retry ? previous : {role:"user", text, at:Date.now()};
+  st.failedStart = null;
+  if (!retry){
+    if (files.length) m.files = files;
+    st.msgs.push(m); novaKeep(c.id, m);
+  }
   if (say === undefined){ st.draft = ""; if (ta) ta.value = ""; nova.att[c.id] = []; }
-  st.run = {text:"", task:null, streamed:false, used:[], tidy:!!opts.tidy, limStart:novaLimNow(), agent:direct, skey, parents:{}, tk:{}};
+  st.run = {text:"", task:null, streamed:false, used:[], tidy:!!opts.tidy, limStart:novaLimNow(), agent:direct, skey, parents:{}, tk:{}, hooks:opts.hooks || null};
   if (state.view !== "inbox" || !opts.tidy) novaRefresh(c.id); else render();
-  const quick = opts.tidy || direct || files.length ? {text:""} : await novaQuick(c, st.msgs, text);
+  const quick = retry || opts.tidy || direct || files.length ? {text:""} : await novaQuick(c, st.msgs, text);
   // The Haiku check is counted with the reply it led to.
   if (quick.use) st.run.use = Object.assign(quick.use, {check:!quick.text});
   if (quick.lim){ if (!st.run.limStart) st.run.limStart = quick.lim; st.run.limEnd = quick.lim; }
@@ -593,7 +632,7 @@ async function novaSend(say, opts){
   // A request the user handed over with the "Continue in …" button is done here, whoever it would normally belong to: no second redirect (no loop between chats).
   const handed = nova.handed === c.id; if (handed) nova.handed = "";
   const rules = handed ? c.rules.split(NOVA_MOVE).join("") + "This request was handed over to you from another chat: do it yourself in this chat and do not hand it on. " : c.rules;
-  const context = (direct ? NOVA_DIRECT(NOVA_WHO[direct] || direct, c.group) : rules) + " " + novaReplyRule(c, direct, nova.ui.detail, !!opts.tidy) + (opts.tidy ? "\n\n" + NOVA_TIDY + listing : "") + (fresh ? "\n\n" + novaRecap(st.msgs) : "");
+  const context = (direct ? NOVA_DIRECT(NOVA_WHO[direct] || direct, c.group) : rules) + " " + novaReplyRule(c, direct, nova.ui.detail, !!opts.tidy) + (opts.tidy ? "\n\n" + NOVA_TIDY + listing : "") + (fresh ? "\n\n" + novaRecap(st.msgs, m) : "");
   const said = files.length ? novaAttNote(text, files) : text;
   const sendText = !fresh && s.id && ver && (s.ver || "") !== ver ? `(Vantage was updated to ${ver} since your last message. Your instructions and tools now are the current ones; where earlier replies in this conversation contradict them, follow the current ones. Carry on with the conversation.)\n\n${said}` : said;
   try { await invoke("nova_send", {root:folder, thread:c.id, session:fresh ? "" : s.id, context, text:sendText, agent, model:"sonnet", preload:fresh,
@@ -601,6 +640,11 @@ async function novaSend(say, opts){
   catch (e){
     // The previous reply of this chat is still running (the page lost track of it): keep the chat busy, do not show an error.
     if (/Still answering/i.test(String(e))){ st.run.stub = true; st.run.task = {who:"", task:"Still working on your last request…"}; novaRefresh(c.id); return novaWaitIdle(c.id); }
+    if (say === undefined){
+      st.failedStart = m;
+      if (!st.draft) st.draft = input;
+      if (att.length) nova.att[c.id] = [...new Map([...att, ...novaAtt(c.id)].map(file => [file.name, file])).values()];
+    }
     st.run.error = String(e); novaFinish(c.id);
   }
 }
@@ -618,6 +662,12 @@ function novaWaitIdle(id){
   }, 4000);
 }
 
+// Optional callbacks of one request (the Morning Report waits for its start and its end). A callback fires once and never breaks the chat.
+function novaHook(hooks, name, arg){
+  if (!hooks || typeof hooks[name] !== "function") return;
+  const f = hooks[name]; hooks[name] = null;
+  try { f(arg); } catch (e) { console.error(e); }
+}
 function novaFinish(id){
   const st = novaSt(id), r = st.run; if (!r) return;
   const limUsed = novaLimDiff(r.limStart, r.limEnd);
@@ -631,6 +681,7 @@ function novaFinish(id){
   const m = Object.assign({role:"nova", text:r.text.trim(), at:Date.now()}, r.error ? {error:r.error} : {}, r.quick ? {quick:true} : {},
     r.use ? {use:r.use} : {}, r.agent ? {agent:r.agent} : {}, r.used.length ? {used:[...new Set(r.used)]} : {}, novaByAgent(r) ? {byAgent:novaByAgent(r)} : {}, (r.denied || []).some(x => x.cmd) ? {denied:r.denied.filter(x => x.cmd).map(x => x.cmd)} : {});
   st.run = null;
+  novaHook(r.hooks, "onEnd", m);
   if (m.text || m.error){ st.msgs.push(m); novaKeep(id, m); }
   if (r.tidy && !r.error) novaTidyApply(id, m.use);
   else if (r.tidy){ novaNotify(id, r.error); if (state.view === "inbox") render(); }
@@ -665,6 +716,7 @@ if (T && T.event) T.event.listen("nova-event", (e) => {
   if (ev.type === "system" && ev.subtype === "init" && ev.session_id && !r.saved){
     r.saved = true;
     r.sid = ev.session_id;
+    novaHook(r.hooks, "onStart");
   }
   // Tokens per agent: every message of a member (they carry the id of the call that started them) is counted for that member, the rest for the one who answers.
   if (ev.type === "assistant" && ev.message && ev.message.usage && ev.message.id){

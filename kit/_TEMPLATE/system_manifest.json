@@ -1,11 +1,11 @@
 {
- "version": "2026-11-25",
+ "version": "2026-12-11",
  "files": {
   "--settings/readme.md": "77c3846fcd3879f149032ced60dc9aa98c12696c92c3509eb35cf8ac8198eb6d",
   "--settings/agents/arga.md": "5b124c506bc0faf710c9b762525389e90678c72ed7a56ffcc12a9713a2d4e208",
   "--settings/agents/bayu.md": "208c515bc7a4fc5fc39e8f373d067efb5c724d7ec5f81375a578c06de27bace8",
   "--settings/agents/laras.md": "7b0fe6b24c8a89be4601bd21f134f51916e1b8bf5e780bbeaae38a3c753f1b0c",
-  "--settings/agents/nova.md": "5c4665c4469bc62db865d0de77960f049157c1b91b71ae2d8928ef7574ae77b8",
+  "--settings/agents/nova.md": "843cb74cdcba062d1b433938c70b48f066a416c1ead36351e8f41403ad34f8e0",
   "--settings/agents/raka.md": "c1eec4e2a20a348e500cc11b512a1a73620489b1ae500ec727037bc5519b1567",
   "--settings/agents/readme.md": "3d160b3b88a88cd2a42b98d1850503522e1587958b5cb867b22335f41e886d99",
   "--settings/agents/sinta.md": "bfdede4b1a54959ac52c7e8b2f66a018adc3833d5c99a41c2e98d5a91cd170be",
@@ -14,7 +14,7 @@
   "--settings/fase/fase_2_profil.md": "b811e02ad943224fc9ad48a064a5ae4ed0018dd53eb9880cb519620ded686b9a",
   "--settings/fase/fase_3_lamaran.md": "c327deec3a5c7f66d0fd2b4537901e20ec4514f733bf5229296761d344c2c69e",
   "--settings/fase/fase_4_interview.md": "490bb51eb9174f7752815ccb2f63235991ad5b1f816fb3216079ba6ec8458f78",
-  "--settings/onboarding/first_run.md": "022aa2d7dc49e2c13267e164c6b1fb9d91763988f1fbd2aa9558864ccee2243b",
+  "--settings/onboarding/first_run.md": "a925589f4b651eef00009bfaa552ef543be7e0c5c6624bfe6382774e665bf319",
   "--settings/onboarding/wawancara_profil.md": "47f6bda4257655f9eaeb9bf70ae845c952f03951cec08c5892be51eb371a541b",
   "--settings/onboarding/wawancara/00_aturan.md": "b5cf1aca725345b554525626d3d3fcbef2c6d91066ef3f75e18d04152e0a27e5",
   "--settings/onboarding/wawancara/kupas_bahan.md": "e644c98768ebf056f0b2b250546871dde6ef5ceecc351ea6af78c16a44ceda24",
@@ -127,7 +127,7 @@
   "--settings/scripts/build_release.py"
  ],
  "package": {
-  "CLAUDE.md": "108fd13306c9a09c53d51ac618705e9d0e9955175adadf8ca97084286015ea10",
+  "CLAUDE.md": "01cb7725a5fd90f8d9194264098bfd390fd6765704d23d7d62e177acd3390b06",
   ".claude/agents/arga.md": "bbc5e40f82b820c63cbcbd35c7d720771689a4988b1e55ead882910e15fbe6f0",
   ".claude/agents/bayu.md": "464f3331a4b28840566dbf197331978ccf1cfee14934c132fb1de4e4b8dc5449",
   ".claude/agents/laras.md": "02ecb4f28ee03cc66e882a6d5f2a1d0e5b94c37788398a2e757a959cc678f124",

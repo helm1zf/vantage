@@ -361,6 +361,9 @@ class NoStaleConcepts(unittest.TestCase):
         ("Chat mana pun boleh memulai pekerjaan apa pun", "chats do their own agent's work; hand-offs are done by the receiving chat"),
         ("Nova DILARANG", "the interview coach is Laras"),
         ("Sikap Mental Nova", "the interview coach is Laras"),
+        ("kamu tidak membuat apa pun", "the app creates the user folder; a ZIP start is the only exception (first_run langkah 0)"),
+        ("cocok dengan nama user", "the user folder is the active profile path from the app, never guessed from a name"),
+        ("folder user baru (salinan", "the app creates the user folder; a ZIP start is the only exception (first_run langkah 0)"),
     ]
     def test_no_stale_phrase_is_left_in_the_kit(self):
         hits = []
@@ -547,6 +550,81 @@ class Aggregators(unittest.TestCase):
         rep.zoom = 0.85; self.assertIn("zoom:0.85", rep.html())
         three = b.Report(dict(full, rekomendasi=ten["rekomendasi"][:3])).html()
         self.assertNotIn("ads brk", three); self.assertLess(three.index('class="act-t"'), three.index("Firma 0"), "few ads: one flowing page, needs-you first")
+
+
+class FolderAndHandoffRules(unittest.TestCase):
+    """Dec 2026 rules: desktop uses the folder the app made (never copy or overwrite); the ZIP path has explicit conditions;
+    install is a separate, asked-once step."""
+    def read(self, *parts):
+        # collapse line wraps so phrases can be checked as written in one sentence
+        return " ".join(open(os.path.join(TEMPLATE, *parts), encoding="utf-8").read().split())
+
+    def test_first_run_has_folder_step_with_zip_conditions(self):
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("## Langkah 0", t)
+        self.assertIn("path profil aktif yang diberikan aplikasi", t)
+        self.assertIn("Jalur ZIP", t)
+        self.assertIn("tidak ada profil aktif dari aplikasi DAN user bilang dia membuka dari ZIP", t)
+        self.assertIn("Tanya sekali dulu", t)
+
+    def test_nova_card_does_not_create_the_user_folder(self):
+        t = self.read("--settings", "agents", "nova.md")
+        self.assertNotIn("folder user baru (salinan", t)
+        self.assertIn("jangan menyalin `_TEMPLATE/`", t)
+
+    def test_kit_root_rules_match_the_folder_step(self):
+        root = open(os.path.join(ROOT, "kit", "CLAUDE.md"), encoding="utf-8").read()
+        self.assertIn("first_run.md` langkah 0", root)
+        self.assertIn("jangan buat atau timpa folder", root)
+
+    def test_check_is_separate_from_install_and_asks_once(self):
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("**cek** (boleh langsung, tanpa izin)", t)
+        self.assertIn("doctor.py` hanya membaca", t)
+        self.assertIn("Boleh aku pasang?", t)
+        self.assertIn("tidak menjawab", t)
+        self.assertIn("jangan tanya lagi di sesi ini", t)
+        self.assertIn("tanpa persetujuan user", t)
+        self.assertNotIn("bantu pasang Google Chrome", t)
+
+    def test_fix_with_nova_button_is_not_install_consent(self):
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("bukan izin pasang", t)
+        self.assertNotIn('menekan "Fix with Nova" di aplikasi untuk item itu', t)
+        self.assertIn("Tidak ada pemasangan karena tombol saja", t)
+
+    def test_decline_or_cancel_continues_without_nagging(self):
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("**Tidak, batal, atau tidak menjawab:**", t)
+        self.assertIn("jangan tanya lagi di sesi ini", t)
+
+    def test_consent_question_agrees_with_the_app_button(self):
+        ui = open(os.path.join(ROOT, "ui", "features", "f03_doctor.js"), encoding="utf-8").read()
+        self.assertIn("ask before installing anything", ui)
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("Tanya sekali, jelas, sebelum bertindak", t)
+        self.assertIn("Boleh aku pasang?", t)
+        self.assertIn("jawaban eksplisit", t)
+
+
+    def test_desktop_uses_the_active_profile_path_exactly(self):
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("path profil aktif yang diberikan aplikasi", t)
+        self.assertIn("persis apa adanya", t)
+        self.assertIn("profil standalone", t)
+        self.assertIn("nama bisa kembar", t)
+        self.assertIn("Jangan menebak", t)
+        self.assertIn("Tidak ada path aktif", t)
+
+    def test_zip_without_profile_routes_to_first_run(self):
+        root = open(os.path.join(ROOT, "kit", "CLAUDE.md"), encoding="utf-8").read()
+        self.assertIn("Tidak ada profil aktif dan user membuka dari ZIP", root)
+        self.assertIn("_TEMPLATE/--settings/onboarding/first_run.md` langkah 0", root)
+        self.assertIn("Jangan menebak dari `identity.json` atau nama user", root)
+
+    def test_nova_card_matches_the_active_path_rule(self):
+        t = self.read("--settings", "agents", "nova.md")
+        self.assertIn("path profil aktif dari aplikasi, persis apa adanya", t)
 
 if __name__ == "__main__":
     unittest.main()
