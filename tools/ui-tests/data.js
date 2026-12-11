@@ -48,5 +48,35 @@ async function open(scan){ const r=await launch({vp:{width:1300,height:900},scan
  const sv=await q.evaluate(()=>({set:window.__calls.filter(c=>c.cmd==='set_next_step').map(c=>c.args), sent:window.__calls.filter(c=>c.cmd==='nova_send').length}));
  t(sv.set.length===1&&sv.set[0].id==='9'&&sv.set[0].due==='2026-11-20'&&sv.set[0].next==='Interview 14:30'&&sv.sent===0,'interview date: the app saves date and time as the next step and sends no message ('+JSON.stringify(sv)+')');
  await rd.b.close();
+ // tracker problems from the scan (missing, missing_copy, unreadable): the banner says what is wrong, Restore only when a good copy exists,
+ // moves are refused before any dialog or drag, and the cards stay visible
+ const AP=[{id:'7',name:'Tracked GmbH',company:'Tracked GmbH',role:'Analyst',status:'Applied',fit:.7,date:'2026-11-01',next:'',due:'',folder:'',stage:'',missing:false,prep:false}];
+ for (const [prob, re, restore] of [['missing',/is missing, so this list/,false],['missing_copy',/last good copy is still there/,true],['unreadable',/cannot read applications\.json/,false]]) {
+   const r=await launch({vp:{width:1300,height:900},scan:{apps_problem:prob,apps:AP}}); const p=r.p;
+   await p.click('nav a[data-view="apps"]'); await p.waitForTimeout(500);
+   const b=await p.evaluate(()=>{ const el=document.getElementById('appsProblem'); return {banner:!!el, text:el?el.innerText:'', restore:!!document.getElementById('btnTrackerRestore'), retry:!!document.getElementById('btnTrackerRetry'), cards:document.querySelectorAll('.card[data-id]').length, blocked:window.trackerBlocksMove()}; });
+   t(b.banner&&re.test(b.text), prob+': the banner says what is wrong ('+b.text.slice(0,70)+')');
+   t(b.restore===restore, prob+': Restore the last good copy only when a good copy exists');
+   t(b.retry===(prob==='unreadable'), prob+': Check again only when the file cannot be read');
+   t(!/undefined|NaN|\[object/.test(b.text), prob+': no undefined in the banner');
+   t(b.blocked&&b.cards===1, prob+': moves are paused and the card stays visible and readable');
+   const drag=await p.evaluate(()=>{ const c=document.querySelector('.card[data-id]'); const r=c.getBoundingClientRect(); const x=r.left+10, y=r.top+10;
+     c.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,button:0,clientX:x,clientY:y})); document.dispatchEvent(new PointerEvent('pointermove',{clientX:x+60,clientY:y+5})); const g=!!document.querySelector('.ghost'); document.dispatchEvent(new PointerEvent('pointerup',{clientX:x+60,clientY:y+5})); return g; });
+   t(!drag, prob+': a card cannot be dragged to another column');
+   const mv=await p.evaluate(async()=>{ window.__calls.length=0; await moveApp('7','Applied','Interview'); return {mv:window.__calls.filter(c=>c.cmd==='move_application').length, dialog:!!document.getElementById('dlgOk'), toast:document.getElementById('toastMsg').textContent}; });
+   t(mv.mv===0 && !mv.dialog && /paused/i.test(mv.toast), prob+': a move (Sent/Interview path too) is refused before any dialog ('+mv.toast.slice(0,40)+')');
+   if (restore) {
+     await p.evaluate(()=>{ window.__extra=Object.assign(window.__extra||{},{restore_tracker:'applications.damaged_2026-11-14.json'}); window.__calls.length=0; });
+     await p.click('#btnTrackerRestore'); await p.waitForTimeout(500);
+     const rs=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='restore_tracker').length);
+     t(rs===1, prob+': Restore runs once and the app refreshes after it');
+   }
+   if (prob==='unreadable') {
+     await p.evaluate(()=>{ window.__calls.length=0; }); await p.click('#btnTrackerRetry'); await p.waitForTimeout(400);
+     const rc=await p.evaluate(()=>({restore:window.__calls.filter(c=>c.cmd==='restore_tracker').length, scans:window.__calls.filter(c=>c.cmd!=='restore_tracker').length}));
+     t(rc.restore===0 && rc.scans>0, prob+': Check again rescans and never restores ('+JSON.stringify(rc)+')');
+   }
+   await r.b.close();
+ }
  console.log(`data: ${ok} ok, ${bad} bad`); process.exit(bad?1:0);
 })();
