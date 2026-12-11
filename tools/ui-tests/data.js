@@ -27,6 +27,15 @@ async function open(scan){ const r=await launch({vp:{width:1300,height:900},scan
    await r.b.close();
   }
  }
+ // restore with no primary file: nothing was set aside, so the toast names no archive (and the archive-name case is covered above)
+ {
+  const rn=await open({apps_problem:'missing_copy'}); const pn=rn.p;
+  await pn.evaluate(()=>{ window.__extra=Object.assign(window.__extra||{},{restore_tracker:'', heal:{'/x/pengguna':{apps_problem:'',apps:[]}}}); window.__calls.length=0; });
+  await pn.click('#btnTrackerRestore'); await pn.waitForTimeout(600);
+  const nr=await pn.evaluate(()=>({restore:window.__calls.filter(c=>c.cmd==='restore_tracker').length, banner:!!document.getElementById('appsProblem'), toast:document.getElementById('toastMsg').textContent}));
+  t(nr.restore===1 && !nr.banner && /^Tracker restored from the last good copy\.$/.test(nr.toast), 'restore with no primary file: the toast names no archive ('+JSON.stringify(nr)+')');
+  await rn.b.close();
+ }
  // empty tracker text points at what really exists
  const r=await open({apps:[]}); await r.p.click('[data-amode="list"]').catch(()=>{}); await r.p.waitForTimeout(300);
  const e=await r.p.evaluate(()=>document.getElementById('view').innerText);

@@ -1958,7 +1958,9 @@ async function restoreTracker(){
   if (!invoke){ toast("Available only in the Vantage application"); return; }
   let kept;
   try { kept = await invoke("restore_tracker", {root:folder}); } catch (e) { toast(String(e)); return; }
-  toast(ft(`Tracker restored. The damaged file is kept as ${kept}.`, `Tracker wiederhergestellt. Die beschädigte Datei bleibt als ${kept} erhalten.`, `Tracker dipulihkan. File yang rusak disimpan sebagai ${kept}.`));
+  // kept is the archive name only when the app really set a file aside; with no primary file there is no archive to name
+  if (kept) toast(ft(`Tracker restored. The damaged file is kept as ${kept}.`, `Tracker wiederhergestellt. Die beschädigte Datei bleibt als ${kept} erhalten.`, `Tracker dipulihkan. File yang rusak disimpan sebagai ${kept}.`));
+  else toast(ft("Tracker restored from the last good copy.", "Tracker aus der letzten guten Kopie wiederhergestellt.", "Tracker dipulihkan dari salinan terakhir yang baik."));
   state.sig = null; await refresh(true);
 }
 document.addEventListener("click", (e) => {
