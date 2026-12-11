@@ -226,7 +226,25 @@ pub(crate) fn script_dir_hint(work: &Path, root: &Path) -> String {
 // What the agents may do without asking: everything a job search needs. Earlier versions allowed only `ls`, `mkdir` and the kit's own
 // scripts, and the agents kept answering "I can't" for ordinary work (installing a Python package, converting a file, reading a CV the
 // user keeps in Downloads). It is the user's own computer and their own Claude account, so every tool is allowed by its bare name.
-const ALLOWED: &[&str] = &["Read", "Write", "Edit", "Glob", "Grep", "Bash", "Task", "Agent", "TodoWrite", "WebSearch", "WebFetch"];
+// Bash is NOT here: a bare shell rule let any command run. Shell use is granted per command: the kit's own scripts (script_rules)
+// and commands the user approved in a chat card (extra_allowed). Measured with the real CLI (permission mode "default"): a bare
+// `Bash` rule ran anything, and `acceptEdits` approved `touch`/`mkdir`-style commands with no rule at all.
+const ALLOWED: &[&str] = &["Read", "Write", "Edit", "Glob", "Grep", "Task", "Agent", "TodoWrite", "WebSearch", "WebFetch"];
+// The one standing shell rule: `python3`/`python` running a script from the kit's script folder (the path the app gives the agent).
+// A chained command (`&&`, `;`, `|`) does not match a prefix rule with a space-star at its end, and the probe showed it refused as a whole.
+pub(crate) fn script_rules(sp: &str) -> Vec<String> {
+    let well_formed = sp.starts_with("./") && sp.ends_with("/--settings/scripts/") && sp.len() <= 200 && !sp.contains("..");
+    if !well_formed || sp.chars().any(|c| "`$;&|<>*\\\n\r\0".contains(c)) { return vec![]; }
+    // A folder name with spaces, brackets or quotes cannot be written into a rule (Claude reads the brackets as the rule's end, and
+    // the quotes change the command text), so the folder part becomes one wildcard. The probe showed it matches only the kit's scripts.
+    let eff = if sp.chars().any(|c| " ()'\"".contains(c)) { "./*/--settings/scripts/".to_string() } else { sp.to_string() };
+    // The agent quotes such a path, so the quoted spellings of the same command are allowed too.
+    let mut rules = vec![];
+    for py in ["python3", "python"] {
+        for quote in ["", "\"", "'"] { rules.push(format!("Bash({py} {quote}{eff}*)")); }
+    }
+    rules
+}
 // The one thing that stays refused: commands that ask for the administrator password. Nothing in a job search needs them.
 const DENIED: &[&str] = &["Bash(sudo *)"];
 
@@ -267,20 +285,24 @@ When the user asks you to fix something, diagnose first and report what is missi
 Never use sudo. Ask before deleting something the user made.";
 // The one place that decides how Vantage starts Claude Code, for chat replies and for the scheduled Morning Report.
 pub(crate) fn cli_command(bin: &Path, work: &Path, root: &Path, note: &str, model: &str, extra_allowed: &[String]) -> Command {
-    let _ = root;
+    let scripts = script_rules(&script_dir_hint(work, root));
     let mut cmd = claude_cmd(bin);
     cmd.current_dir(work)
         .args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
-        .args(["--permission-mode", "acceptEdits", "--permission-prompts", "none", "--append-system-prompt", note])
+        // "default" (not acceptEdits): every tool outside the allow list is refused, with no prompt to answer.
+        .args(["--permission-mode", "default", "--permission-prompts", "none", "--append-system-prompt", note])
         // No MCP connectors from the user's own Claude setup (Gmail, Canva, …): Vantage does not use them, and their
         // tool lists alone add tens of thousands of tokens to every session.
         .arg("--strict-mcp-config")
         // Only the tools Vantage uses, and none of the user's own plugins and skills: together they halve what every
         // step of a reply has to carry (about 33k to 15k tokens measured).
         .arg("--tools").args(TOOLS)
-        .args(["--setting-sources", "project,local"])
+        // Only the folder's shared project settings. "local" (.claude/settings.local.json) is left out: a file there granted
+        // Bash in the probe. Excluding all sources breaks --agent, so the agents still come from the project folder.
+        .args(["--setting-sources", "project"])
         .args(["--model", model])
         .arg("--allowedTools").args(ALLOWED)
+        .args(scripts)
         .args(extra_allowed.iter().filter(|p| extra_rule_ok(p)).take(40))
         .arg("--disallowedTools").args(DENIED);
     cmd
@@ -993,18 +1015,57 @@ mod tests {
     }
 
     #[test]
-    fn the_agents_are_free_to_work() {
-        // Users reported agents refusing ordinary work. Every tool is allowed by its bare name; only sudo is refused.
+    fn the_agents_have_no_bare_shell_and_keep_their_file_tools() {
+        // Least privilege: file and web tools are allowed by name, Bash is not. Shell is granted per command only.
         let args = cli_args(&[]);
         let allowed = after(&args, "--allowedTools");
-        for bare in ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebSearch", "WebFetch", "Task"] {
-            assert!(allowed.contains(&bare.to_string()), "{bare} must be allowed without a path or command rule");
+        for bare in ["Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch", "Task"] {
+            assert!(allowed.contains(&bare.to_string()), "{bare} must stay allowed");
         }
-        assert_eq!(after(&args, "--disallowedTools"), vec!["Bash(sudo *)".to_string()], "sudo is the only refused command");
-        let tools = after(&args, "--tools");
-        for t in ["Read", "Write", "Edit", "Glob", "Grep", "Bash"] { assert!(tools.contains(&t.to_string()), "{t} must be available"); }
+        assert!(!allowed.iter().any(|r| r == "Bash"), "a bare Bash rule must never come back: {allowed:?}");
+        assert_eq!(after(&args, "--disallowedTools"), vec!["Bash(sudo *)".to_string()], "sudo stays refused");
+        // Bash stays in the tool list so the model can ask; the allow list decides what runs.
+        assert!(after(&args, "--tools").contains(&"Bash".to_string()));
+        assert_eq!(after(&args, "--permission-mode"), vec!["default".to_string()]);
+        assert_eq!(after(&args, "--setting-sources"), vec!["project".to_string()], "the folder's local settings are not a trusted source");
         // The same holds wherever the user's folder is.
-        assert_eq!(after(&cli_args_for("/pkg", "/pkg/Helmi M\u{fc}ller", &[]), "--allowedTools"), allowed);
+        // The file tools are the same wherever the folder is; only the kit-script shell rule follows the folder's path.
+        let other = after(&cli_args_for("/pkg", "/pkg/Helmi M\u{fc}ller", &[]), "--allowedTools");
+        let files = |v: &[String]| v.iter().filter(|r| !r.starts_with("Bash(")).cloned().collect::<Vec<_>>();
+        assert_eq!(files(&other), files(&allowed));
+    }
+
+    #[test]
+    fn the_only_standing_shell_rule_is_the_kit_scripts_python() {
+        let rules = script_rules("./--settings/scripts/");
+        let want = [
+            "Bash(python3 ./--settings/scripts/*)", "Bash(python3 \"./--settings/scripts/*)", "Bash(python3 './--settings/scripts/*)",
+            "Bash(python ./--settings/scripts/*)", "Bash(python \"./--settings/scripts/*)", "Bash(python './--settings/scripts/*)",
+        ];
+        assert_eq!(rules, want.map(String::from));
+        let args = cli_args(&[]);
+        let allowed = after(&args, "--allowedTools");
+        for r in &rules { assert!(allowed.contains(r), "{r} must be in the allow list"); }
+        // A script folder that is not the kit's shape, or that tries to smuggle a second command, gets no rule.
+        for bad in ["/abs/scripts/", "./a/../../etc/", "./x; rm -rf /", "./x$(id)/", "./x`id`/", "./x\"/", "./x*/", "./x"] {
+            assert!(script_rules(bad).is_empty(), "no rule for {bad:?}");
+        }
+        assert_eq!(script_rules("./Helmi M\u{fc}ller/--settings/scripts/").len(), 6, "a folder with spaces and umlauts still gets its rules");
+        // Special characters in the folder name become one wildcard segment, never text inside the rule.
+        for name in ["Helmi (Mu) 1", "O'Brien", "Anna \"Ann\" B"] {
+            let rules = script_rules(&format!("./{name}/--settings/scripts/"));
+            assert_eq!(rules.len(), 6, "{name}");
+            assert!(rules.iter().all(|r| r.contains("./*/--settings/scripts/*)")), "{rules:?}");
+        }
+    }
+
+    #[test]
+    fn an_approved_command_is_allowed_only_as_that_exact_command() {
+        // A chat approval passes its exact command through; a chained one is not allowed by the same approval.
+        let args = cli_args(&["Bash(touch canary1.txt)".into(), "Bash(ls && rm -rf x)".into()]);
+        let allowed = after(&args, "--allowedTools");
+        assert!(allowed.contains(&"Bash(touch canary1.txt)".to_string()));
+        assert!(!allowed.iter().any(|r| r.contains("rm -rf")), "{allowed:?}");
     }
 
     #[test]

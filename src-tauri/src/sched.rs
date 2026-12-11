@@ -86,18 +86,29 @@ fn local_ts(n: NaiveDateTime) -> i64 {
     Local.from_local_datetime(&n).earliest().map(|d| d.timestamp()).unwrap_or(0)
 }
 
-// Whether today already has a Morning Report with its JSON (a manual run counts: the day is not searched twice).
+// Whether today already has a finished Morning Report (a manual run counts: the day is not searched twice).
+// "Finished" means the kit's own validator says OK: the same check (--settings/scripts/check_report.py) the kit runs
+// before it builds the report, so the scheduler and the kit cannot disagree. If the validator cannot run, the report
+// does not count and the run is reported as not done.
 pub fn report_exists_on(root: &Path, day: NaiveDate) -> bool {
     let dir = root.join("02_workflow").join("Laporan_Pagi").join(day.format("%Y-%m-%d").to_string());
     let Ok(files) = fs::read_dir(dir) else { return false };
-    files.flatten().any(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.contains("Laporan_Pagi") || !name.ends_with(".json") || !entry.path().is_file() { return false; }
-        fs::File::open(entry.path()).ok()
-            .and_then(|file| serde_json::from_reader::<_, serde_json::Value>(BufReader::new(file)).ok())
-            .is_some_and(|report| report.is_object())
-    })
+    let reports: Vec<PathBuf> = files.flatten().map(|entry| entry.path()).filter(|path| {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        name.contains("Laporan_Pagi") && name.ends_with(".json") && path.is_file()
+    }).collect();
+    reports.iter().any(|report| kit_validator_ok(root, report))
+}
+
+// Runs the kit validator on one report file. True only when it prints OK and exits 0.
+fn kit_validator_ok(root: &Path, report: &Path) -> bool {
+    let script = root.join("--settings").join("scripts").join("check_report.py");
+    if !script.is_file() { return false; }
+    let Ok(py) = crate::pyfind::for_kit_scripts() else { return false };
+    let mut c = Command::new(py);
+    crate::quiet(&mut c);
+    let Ok(out) = c.current_dir(root).arg(&script).arg(report).output() else { return false };
+    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "OK"
 }
 fn keywords_set(root: &Path) -> bool {
     fs::read_to_string(settings_dir(root).join("search_settings.json")).ok()
@@ -654,9 +665,30 @@ mod tests {
         assert_eq!(run_report_arg(&a(&["app", "--run-report", "--other"])), None);
         assert_eq!(run_report_arg(&a(&["app"])), None);
     }
+    // A dummy folder with the kit's own validator copied in (the same files a user's folder gets from the kit).
+    fn kit_folder(name: &str) -> PathBuf {
+        let root = tmp(name);
+        let scripts = root.join("--settings").join("scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kit/_TEMPLATE/--settings/scripts");
+        for entry in fs::read_dir(kit).unwrap().flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "py") { fs::copy(&p, scripts.join(entry.file_name())).unwrap(); }
+        }
+        root
+    }
+    // The kit's own dummy sample report (run_smoke_test.SAMPLE_LAPORAN), printed by the kit's Python.
+    fn kit_sample_report(root: &Path) -> String {
+        let py = crate::pyfind::for_kit_scripts().expect("python for the kit scripts");
+        let code = "import json,sys; sys.path.insert(0, sys.argv[1]); import run_smoke_test as r; print(json.dumps(r.SAMPLE_LAPORAN, ensure_ascii=False))";
+        let out = Command::new(py).arg("-c").arg(code).arg(root.join("--settings").join("scripts")).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
     #[test]
-    fn a_report_of_today_is_found_and_other_days_are_not() {
-        let root = tmp("rep");
+    fn a_report_counts_only_when_the_kit_validator_accepts_it() {
+        let root = kit_folder("rep");
         let day = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
         assert!(!report_exists_on(&root, day));
         let d = root.join("02_workflow/Laporan_Pagi/2026-11-09");
@@ -666,9 +698,30 @@ mod tests {
         let report = d.join("2026-11-09_Laporan_Pagi.json");
         fs::write(&report, "{\"rekomendasi\": [").unwrap();
         assert!(!report_exists_on(&root, day), "a truncated JSON file is not a finished report");
-        fs::write(report, "{}").unwrap();
-        assert!(report_exists_on(&root, day));
+        // the bug QA found: an empty object was counted as a finished report
+        fs::write(&report, "{}").unwrap();
+        assert!(!report_exists_on(&root, day), "an empty object is not a finished report");
+        // missing required fields and wrong types, like the kit validator rejects
+        let mut missing = serde_json::from_str::<serde_json::Value>(&kit_sample_report(&root)).unwrap();
+        missing.as_object_mut().unwrap().remove("rekomendasi");
+        fs::write(&report, missing.to_string()).unwrap();
+        assert!(!report_exists_on(&root, day), "a report without rekomendasi is not finished");
+        let mut wrong = serde_json::from_str::<serde_json::Value>(&kit_sample_report(&root)).unwrap();
+        wrong["ambang_skor"] = serde_json::json!("80");
+        fs::write(&report, wrong.to_string()).unwrap();
+        assert!(!report_exists_on(&root, day), "a text score instead of a number is not finished");
+        // the kit's valid sample is accepted, and other days are not
+        fs::write(&report, kit_sample_report(&root)).unwrap();
+        assert!(report_exists_on(&root, day), "a report the kit validator accepts is finished");
         assert!(!report_exists_on(&root, NaiveDate::from_ymd_opt(2026, 11, 10).unwrap()));
+    }
+    #[test]
+    fn without_the_kit_validator_no_report_counts() {
+        let root = tmp("rep-noscript");
+        let d = root.join("02_workflow/Laporan_Pagi/2026-11-09");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("2026-11-09_Laporan_Pagi.json"), "{}").unwrap();
+        assert!(!report_exists_on(&root, NaiveDate::from_ymd_opt(2026, 11, 9).unwrap()));
     }
     #[test]
     fn keywords_are_required_before_a_run() {
