@@ -2156,7 +2156,7 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--print-cli-args") { nova::print_cli_args(args.get(i + 1).map(String::as_str).unwrap_or("."), args.get(i + 2).map(String::as_str).unwrap_or("."), args.get(i + 3).map(String::as_str).unwrap_or("")); std::process::exit(0); }
     nova::sweep_stale_run_files();
     if args.iter().any(|a| a == sched::FLAG) {
-        std::process::exit(match sched::run_report_arg(&args) { Some(root) => sched::run_scheduled(&root), None => 2 });
+        std::process::exit(match sched::run_report_arg(&args) { Some(root) => sched::run_scheduled(&root, sched::ack_arg(&args)), None => 2 });
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

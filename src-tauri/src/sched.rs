@@ -387,30 +387,54 @@ pub(crate) fn run_now_in(root: &str, start: &dyn Fn(&str) -> Result<(), String>)
     }
     match start(root) { Ok(()) => SchedRunReply { started: true, reason: String::new(), can_retry: false }, Err(e) => no(&e, true) }
 }
-// How long a new run has to take the lock before the page may be told "started". Losing the race ends in milliseconds.
-const HANDSHAKE: Duration = Duration::from_millis(2500);
-// `started` is true only when the run did not end at once with BUSY_EXIT (it lost to a run that started at the same moment).
-pub(crate) fn handshake(child: &mut std::process::Child, window: Duration) -> Result<(), String> {
+// How long a new run has to confirm that it holds the lock. A slow start (a busy disk, a virus scanner) gets time; a run that
+// does not confirm in time is stopped, so it can never begin later without the page knowing.
+const HANDSHAKE: Duration = Duration::from_secs(10);
+const ACK_FLAG: &str = "--ack-file";
+// "--ack-file <path>" from the command line, if present: the run writes that file once it holds the lock.
+pub fn ack_arg(args: &[String]) -> Option<PathBuf> {
+    let i = args.iter().position(|a| a == ACK_FLAG)?;
+    args.get(i + 1).filter(|p| !p.starts_with("--")).map(PathBuf::from)
+}
+// `started` is true only on a positive sign from the new run itself: it wrote the ack file after taking the lock.
+// Exit with BUSY_EXIT (lost the race), any other exit without the sign (also a crash or a signal), a failed wait and a timeout
+// are all "not started", and a run that is still unconfirmed at the deadline is stopped.
+pub(crate) fn handshake(child: &mut std::process::Child, ack: &Path, window: Duration) -> Result<(), String> {
     let t0 = Instant::now();
     loop {
+        if ack.is_file() { return Ok(()); }
         match child.try_wait() {
-            Ok(Some(st)) if st.code() == Some(BUSY_EXIT) => return Err("Another run is going on.".into()),
-            Ok(Some(st)) if st.code() == Some(2) => return Err("Vantage could not take its run lock. Check that the folder is writable, then try again.".into()),
-            Ok(Some(_)) => return Ok(()),   // it ran and ended; its outcome is in the state file
-            Ok(None) if t0.elapsed() >= window => return Ok(()),
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => return Ok(()),
+            Ok(Some(st)) => {
+                if ack.is_file() { return Ok(()); }   // it confirmed and was already done
+                return Err(match st.code() {
+                    Some(BUSY_EXIT) => "Another run is going on.".to_string(),
+                    Some(2) => "Vantage could not take its run lock. Check that the folder is writable, then try again.".to_string(),
+                    _ => "The run stopped before it started. Please try again.".to_string(),
+                });
+            }
+            Ok(None) if t0.elapsed() >= window => {
+                let _ = child.kill(); let _ = child.wait();
+                return Err("The run did not start in time and was stopped. Please try again.".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => { let _ = child.kill(); let _ = child.wait(); return Err("The run could not be checked and was stopped. Please try again.".into()); }
         }
     }
 }
+static ACK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn spawn_run(root: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|_| "Vantage could not find its own program to start the run.".to_string())?;
+    let n = ACK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let ack = settings_dir(Path::new(root)).join(format!("report_run.ack-{}-{t:x}-{n}", std::process::id()));
+    let _ = fs::create_dir_all(settings_dir(Path::new(root)));
     let mut c = Command::new(exe);
     crate::quiet(&mut c);
-    let mut child = c.arg(FLAG).arg(root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+    let mut child = c.arg(FLAG).arg(root).arg(ACK_FLAG).arg(&ack).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         .map_err(|_| "The run could not be started on this computer.".to_string())?;
-    let r = handshake(&mut child, HANDSHAKE);
-    std::thread::spawn(move || { let _ = child.wait(); });   // no zombie; the run's result is in the state file
+    let r = handshake(&mut child, &ack, HANDSHAKE);
+    let _ = fs::remove_file(&ack);
+    if r.is_ok() { std::thread::spawn(move || { let _ = child.wait(); }); }   // no zombie; the run's result is in the state file
     r
 }
 // Runs apart from the window thread: the short handshake must not freeze the page.
@@ -538,10 +562,10 @@ fn lock_busy(root: &Path) -> Result<bool, String> {
 }
 
 // The whole unattended run. Returns the exit code (BUSY_EXIT when another run holds the lock).
-pub fn run_scheduled(root: &str) -> i32 {
-    run_scheduled_with(Path::new(root), &run_attempts)
+pub fn run_scheduled(root: &str, ack: Option<PathBuf>) -> i32 {
+    run_scheduled_with(Path::new(root), ack.as_deref(), &run_attempts)
 }
-pub(crate) fn run_scheduled_with(root: &Path, runner: &dyn Fn(&Path) -> RunResult) -> i32 {
+pub(crate) fn run_scheduled_with(root: &Path, ack: Option<&Path>, runner: &dyn Fn(&Path) -> RunResult) -> i32 {
     let start = now_ts();
     // Every outcome is written to the state file, so the page shows it the next time the app opens (the run itself has no window).
     let finish = |ok: bool, error: &str, denied: Vec<String>| {
@@ -560,6 +584,10 @@ pub(crate) fn run_scheduled_with(root: &Path, runner: &dyn Fn(&Path) -> RunResul
             return 2;
         }
     };
+    // The sign for whoever started this run (the page): the lock is held, so the run is going to happen. No sign, no run.
+    if let Some(a) = ack {
+        if fs::write(a, "ok").is_err() { return 2; }
+    }
     let (result, denied) = runner(root);
     match result { Ok(()) => finish(true, "", denied), Err(e) => finish(false, &e, denied) }
 }
@@ -816,6 +844,9 @@ mod tests {
         assert_eq!(run_report_arg(&a(&["app", "--run-report"])), None);
         assert_eq!(run_report_arg(&a(&["app", "--run-report", "--other"])), None);
         assert_eq!(run_report_arg(&a(&["app"])), None);
+        assert_eq!(ack_arg(&a(&["app", "--run-report", "/x", "--ack-file", "/t/a"])), Some(PathBuf::from("/t/a")));
+        assert_eq!(ack_arg(&a(&["app", "--run-report", "/x"])), None);
+        assert_eq!(ack_arg(&a(&["app", "--ack-file", "--run-report"])), None);
     }
     // A dummy folder with the kit's own validator copied in (the same files a user's folder gets from the kit).
     fn kit_folder(name: &str) -> PathBuf {
@@ -989,7 +1020,7 @@ mod tests {
         let gate = std::sync::Barrier::new(2);
         let runner = |_: &Path| { runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst); std::thread::sleep(Duration::from_millis(400)); (Ok(()), vec![]) };
         let codes: Vec<i32> = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..2).map(|_| s.spawn(|| { gate.wait(); run_scheduled_with(&root, &runner) })).collect();
+            let hs: Vec<_> = (0..2).map(|_| s.spawn(|| { gate.wait(); run_scheduled_with(&root, None, &runner) })).collect();
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1, "only one run may start: {codes:?}");
@@ -998,7 +1029,7 @@ mod tests {
         let st = read_state(&root);
         assert!(st.ok && st.error.is_empty() && st.end >= st.start, "the loser must not touch the state: {st:?}");
         // The lock is free again once the result is saved, and a later run works.
-        assert_eq!(run_scheduled_with(&root, &|_| (Err("later".into()), vec![])), 1);
+        assert_eq!(run_scheduled_with(&root, None, &|_| (Err("later".into()), vec![])), 1);
         assert_eq!(read_state(&root).error, "later");
     }
 
@@ -1006,35 +1037,104 @@ mod tests {
     fn the_lock_is_held_until_the_result_is_saved_and_fails_closed() {
         let (root, _) = folder_with_report("lockhold", "2026-11-09");
         // While the runner works, the lock is held; the state of that run is already written when the lock is free again.
-        let r = run_scheduled_with(&root, &|root| { assert!(lock_busy(root).unwrap(), "held during the run"); (Ok(()), vec![]) });
+        let r = run_scheduled_with(&root, None, &|root| { assert!(lock_busy(root).unwrap(), "held during the run"); (Ok(()), vec![]) });
         assert_eq!(r, 0);
         assert!(!lock_busy(&root).unwrap() && read_state(&root).ok, "released only after the state is saved");
         // A panicking run still releases the lock (a crash or kill is released by the OS).
-        let _ = std::panic::catch_unwind(|| run_scheduled_with(&root, &|_| panic!("boom")));
+        let _ = std::panic::catch_unwind(|| run_scheduled_with(&root, None, &|_| panic!("boom")));
         assert!(!lock_busy(&root).unwrap());
         // The lock cannot be opened: nothing runs and the state is left alone.
         let before = read_state(&root);
         fs::remove_file(lock_path(&root)).unwrap();
         fs::create_dir(lock_path(&root)).unwrap();
-        assert_eq!(run_scheduled_with(&root, &|_| panic!("must not run without the lock")), 2);
+        assert_eq!(run_scheduled_with(&root, None, &|_| panic!("must not run without the lock")), 2);
         assert_eq!(read_state(&root), before);
         assert!(lock_busy(&root).is_err(), "an unreadable lock is never taken for free");
     }
 
+    // A stand-in for the new run: a shell command that may write the ack file, exit, die by signal or hang.
+    fn fake_run(script: &str) -> std::process::Child {
+        #[cfg(unix)] { Command::new("sh").arg("-c").arg(script).spawn().unwrap() }
+        #[cfg(windows)] { Command::new("cmd").args(["/C", script]).spawn().unwrap() }
+    }
+    #[cfg(unix)]
     #[test]
-    fn the_page_is_told_started_only_when_the_new_run_did_not_lose_the_race() {
-        let spawn = |code: i32| {
-            #[cfg(unix)] { Command::new("sh").arg("-c").arg(format!("exit {code}")).spawn().unwrap() }
-            #[cfg(windows)] { Command::new("cmd").args(["/C", &format!("exit {code}")]).spawn().unwrap() }
-        };
+    fn the_page_is_told_started_only_after_the_new_run_confirms_it_holds_the_lock() {
+        let dir = tmp("ack");
+        let ack = dir.join("ack");
         let w = Duration::from_secs(10);
-        assert_eq!(handshake(&mut spawn(BUSY_EXIT), w), Err("Another run is going on.".to_string()));
-        assert!(handshake(&mut spawn(2), w).unwrap_err().contains("run lock"));
-        assert_eq!(handshake(&mut spawn(0), w), Ok(()));
-        assert_eq!(handshake(&mut spawn(1), w), Ok(()), "a run that failed has its error in the state file");
-        // Still working after the window: it holds the lock, so it started.
-        #[cfg(unix)]
-        { let mut c = Command::new("sleep").arg("5").spawn().unwrap(); assert_eq!(handshake(&mut c, Duration::from_millis(100)), Ok(())); let _ = c.kill(); let _ = c.wait(); }
+        let ack_s = ack.to_string_lossy().to_string();
+        let _ = fs::remove_file(&ack);
+        // Confirmed, then still working or already done: started.
+        assert_eq!(handshake(&mut fake_run(&format!("echo ok > '{ack_s}'; sleep 1")), &ack, w), Ok(()));
+        let _ = fs::remove_file(&ack);
+        assert_eq!(handshake(&mut fake_run(&format!("echo ok > '{ack_s}'")), &ack, w), Ok(()));
+        let _ = fs::remove_file(&ack);
+        // Lost the race, lock trouble, plain exit, crash by signal: never started.
+        assert_eq!(handshake(&mut fake_run(&format!("exit {BUSY_EXIT}")), &ack, w), Err("Another run is going on.".to_string()));
+        assert!(handshake(&mut fake_run("exit 2"), &ack, w).unwrap_err().contains("run lock"));
+        assert!(handshake(&mut fake_run("exit 0"), &ack, w).unwrap_err().contains("stopped before it started"), "exit 0 without the sign is not a start");
+        assert!(handshake(&mut fake_run("exit 1"), &ack, w).unwrap_err().contains("stopped before it started"));
+        assert!(handshake(&mut fake_run("kill -9 $$"), &ack, w).unwrap_err().contains("stopped before it started"), "a run killed by a signal has no exit code");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_is_slow_to_confirm_is_stopped_so_it_cannot_start_later() {
+        let dir = tmp("ack-slow");
+        let ack = dir.join("ack");
+        // It would confirm after 5 seconds; the deadline is 300 ms: not started, and the process is gone (it cannot confirm or run later).
+        let mut c = fake_run(&format!("sleep 5; echo ok > '{}'", ack.to_string_lossy()));
+        let t0 = Instant::now();
+        let e = handshake(&mut c, &ack, Duration::from_millis(300)).unwrap_err();
+        assert!(e.contains("did not start in time"), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(3));
+        assert!(c.try_wait().unwrap().is_some(), "the unconfirmed run was stopped");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!ack.exists(), "a stopped run never confirms later");
+    }
+
+    // A real second process: the test program itself, started again with this one test selected and the folder in the environment.
+    #[test]
+    fn child_probe_for_the_cross_process_test() {
+        let Some(root) = std::env::var_os("VANTAGE_SCHED_PROBE_ROOT") else { return };
+        let ack = std::env::var_os("VANTAGE_SCHED_PROBE_ACK").map(PathBuf::from);
+        let code = run_scheduled_with(Path::new(&root), ack.as_deref(), &|root| {
+            use std::io::Write;
+            let mut f = fs::OpenOptions::new().create(true).append(true).open(root.join("probe_runs.log")).unwrap();
+            writeln!(f, "run {}", std::process::id()).unwrap();
+            std::thread::sleep(Duration::from_millis(1500));
+            (Ok(()), vec![])
+        });
+        std::process::exit(code);
+    }
+    #[test]
+    fn two_real_processes_started_together_run_once_and_the_page_hears_the_truth() {
+        let (root, _) = folder_with_report("xproc", "2026-11-09");
+        let exe = std::env::current_exe().unwrap();
+        let start = |n: u32| {
+            let ack = root.join(format!("ack{n}"));
+            let child = Command::new(&exe).args(["--exact", "sched::tests::child_probe_for_the_cross_process_test", "--nocapture", "--test-threads=1"])
+                .env("VANTAGE_SCHED_PROBE_ROOT", &root).env("VANTAGE_SCHED_PROBE_ACK", &ack)
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            (child, ack)
+        };
+        let (mut a, ack_a) = start(1);
+        let (mut b, ack_b) = start(2);
+        let (ra, rb) = std::thread::scope(|s| {
+            let ha = s.spawn(|| handshake(&mut a, &ack_a, Duration::from_secs(60)));
+            let hb = s.spawn(|| handshake(&mut b, &ack_b, Duration::from_secs(60)));
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+        let mut verdicts = vec![ra.is_ok(), rb.is_ok()]; verdicts.sort();
+        assert_eq!(verdicts, vec![false, true], "exactly one is told started: {ra:?} {rb:?}");
+        let loser = if ra.is_err() { ra } else { rb };
+        assert_eq!(loser, Err("Another run is going on.".to_string()));
+        let _ = a.wait(); let _ = b.wait();
+        let log = fs::read_to_string(root.join("probe_runs.log")).unwrap();
+        assert_eq!(log.lines().count(), 1, "only one process ran: {log}");
+        let st = read_state(&root);
+        assert!(st.ok && st.error.is_empty(), "one consistent final state: {st:?}");
+        assert!(!lock_busy(&root).unwrap(), "the lock is free at the end");
     }
 
     #[test]
