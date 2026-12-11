@@ -151,7 +151,7 @@ beda strukturnya — bukan tidak konsisten:
    dipindah/di-rename (baik di `01_Pipeline/` maupun `02_Sent/`) — supaya tetap
    match ke lokasi barunya, kalau tidak tracker Excel jadi nunjuk ke path yang
    sudah tidak ada.
-7. Jalankan ulang `python 03_Tracker/build_tracker.py` sesudah semua `folder` di
+7. Jalankan ulang `python3 ./02_workflow/03_Tracker/build_tracker.py` sesudah semua `folder` di
    `applications.json` diperbarui, lalu verifikasi tracker-nya generate tanpa error.
 8. Kalau ada folder di `02_Sent/` yang `<Jenis>`-nya tidak bisa dipastikan (tidak
    ada field `tipe`, JD/Analisis juga tidak menyebut kontraknya eksplisit) —
@@ -172,13 +172,13 @@ Sistem" di bawah — semuanya generik/non-personal, aman ditimpa penuh. Ini
 menambahkan: (a) validasi struktur dasar `identity.json`/`applications.json`
 supaya kesalahan field ketauan dengan pesan jelas di titik input, bukan crash
 samar di tengah builder; (b) `run_smoke_test.py`, simulasi user-baru end-to-end
-buat verifikasi cepat builder masih jalan sesudah perubahan apa pun (jalankan
-`python --settings/run_smoke_test.py` kapan pun ragu); (c) `verify_consistency.py`
+buat verifikasi cepat builder masih jalan sesudah perubahan apa pun (skrip pengembang: agen
+tidak menjalankannya; lewati kalau ragu); (c) `verify_consistency.py`
 sekarang juga menulis tiap hasil run-nya ke
 `01_user_documents/--usersettings/activity.log` (append-only) — jejak audit persisten
 yang independen dari transcript chat.
 
-**Setelah replace, jalankan `python --settings/run_smoke_test.py` sekali** buat
+**Setelah replace, smoke test dijalankan pengembang (`run_smoke_test.py`; agen tidak menjalankannya)** buat
 pastikan builder masih berfungsi normal pasca-migrasi — bukan cuma dipercaya dari
 tidak adanya error saat replace file.
 

@@ -31,11 +31,14 @@ def read(path):
         return re.sub(r"\s+", " ", f.read())
 
 
-def kit_text_files():
+def kit_text_files(include_migration_log=False):
     out = []
     for pattern in ("**/*.md", "**/*.json"):
         out += glob.glob(os.path.join(KIT, pattern), recursive=True)
-    # The migration log quotes old wording on purpose; it is not an instruction to any agent.
+    # The migration log quotes old script names (history, not in scripts/). Names are checked without it; calls
+    # are checked with it, because sop/update.md tells the agent to carry out its migration blocks.
+    if include_migration_log:
+        return sorted(out)
     return sorted(p for p in out if os.path.basename(p) != "riwayat_migrasi.md")
 
 
@@ -271,7 +274,7 @@ class PythonCallsMatchInventory(unittest.TestCase):
         cls.module_calls = {" ".join(c["bentuk"].split()[:3]) for c in inv["perintah_lain"]}
 
     def calls(self):
-        for path in (p for p in kit_text_files() if p.endswith(".md")):
+        for path in (p for p in kit_text_files(include_migration_log=True) if p.endswith(".md")):
             with open(path, encoding="utf-8") as f:
                 for n, line in enumerate(f.read().splitlines(), 1):
                     for m in self.CALL.finditer(line):
