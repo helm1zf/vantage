@@ -998,6 +998,10 @@ mod tests {
             "Bash(python3 -c print(1))", "Bash(python3 ./--settings/scripts/check_links.py && rm x)", "Bash(*)",
         ].map(String::from);
         assert_eq!(approved_rules(&asked, &scripts), vec!["Bash(python3 ./--settings/scripts/check_links.py)".to_string(), "Bash(python3 ./--settings/scripts/check_links.py *)".to_string()]);
+        // Each of these must be refused, not only the ones above.
+        let refused = ["Bash(sh -c x)", "Bash(bash -c x)", "Bash(zsh -c x)", "Bash(env x)", "Bash(xargs rm)", "Bash(node x.js)", "Bash(perl -e x)",
+                       "Bash(curl https://example.invalid)", "Bash(open x)", "Bash(python3 *)", "Bash(find . -delete)"].map(String::from);
+        assert!(approved_rules(&refused, &scripts).is_empty(), "{:?}", approved_rules(&refused, &scripts));
     }
 
     #[test]
