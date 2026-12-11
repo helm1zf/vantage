@@ -1968,6 +1968,7 @@ async fn set_next_step(root: String, id: String, next: String, due: String) -> R
 }
 
 // A damaged tracker file with a good copy next to it: the copy becomes the tracker again and the damaged file is kept beside it.
+// Returns the name of that kept file, or "" when the tracker was missing and nothing was set aside.
 // No agent is needed for that (before 0.11.1 it was a message to Arga). Without a good copy the app does nothing here.
 fn restore_tracker_sync(root: &Path) -> Result<String, String> {
     let jp = apps_json(root);
@@ -1984,11 +1985,13 @@ fn restore_tracker_sync(root: &Path) -> Result<String, String> {
     let mut keep = jp.with_file_name(format!("applications.damaged_{y}-{m:02}-{d:02}.json"));
     let mut n = 2;
     while keep.exists() { keep = jp.with_file_name(format!("applications.damaged_{y}-{m:02}-{d:02}_{n}.json")); n += 1; }
-    if jp.is_file() { fs::rename(&jp, &keep).map_err(|e| format!("Could not set the damaged file aside: {e}"))?; }
-    if let Err(e) = write_atomic(&jp, &text) { let _ = fs::rename(&keep, &jp); return Err(e); }
+    // Only a file that is really there is set aside; when the tracker was missing nothing is archived and the reply says so ("").
+    let archived = jp.is_file();
+    if archived { fs::rename(&jp, &keep).map_err(|e| format!("Could not set the damaged file aside: {e}"))?; }
+    if let Err(e) = write_atomic(&jp, &text) { if archived { let _ = fs::rename(&keep, &jp); } return Err(e); }
     log_change(root, "Tracker restored from the last good copy (done in the app)");
     rebuild_tracker(root);
-    Ok(keep.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+    Ok(if archived { keep.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default() } else { String::new() })
 }
 #[tauri::command]
 async fn restore_tracker(root: String) -> Result<String, String> {
@@ -2584,6 +2587,31 @@ mod tests {
         assert_eq!(read_apps_checked(&apps_json(&root)).1, AppsFile::Fine);
         assert!(st.join("app_changes.log").is_file());
         move_app_sync(&root, "7", "Interview R1", None, None, None).expect("the move works after the restore");
+    }
+    #[test]
+    fn restore_says_nothing_was_archived_when_the_file_was_missing_and_names_the_archive_when_it_was_not() {
+        // Missing: nothing to set aside, the reply is empty and no applications.damaged_* appears.
+        let (root, st, _f) = board_fixture("rs_missing");
+        fs::write(last_good_path(&apps_json(&root)), ONE_APP).unwrap();
+        assert_eq!(restore_tracker_sync(&root).unwrap(), "");
+        let damaged = |st: &Path| fs::read_dir(st).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("applications.damaged_")).count();
+        assert_eq!(damaged(&st), 0, "no archive was made");
+        assert_eq!(fs::read_to_string(apps_json(&root)).unwrap(), ONE_APP);
+        // Damaged: the bad file is set aside under the name the reply gives, with its bytes intact.
+        let (root, st, _f) = board_fixture("rs_damaged");
+        fs::write(last_good_path(&apps_json(&root)), ONE_APP).unwrap();
+        fs::write(apps_json(&root), "{broken").unwrap();
+        let kept = restore_tracker_sync(&root).unwrap();
+        assert!(kept.starts_with("applications.damaged_") && st.join(&kept).is_file(), "{kept}");
+        assert_eq!(fs::read_to_string(st.join(&kept)).unwrap(), "{broken");
+        assert_eq!(damaged(&st), 1);
+        // The empty template over a good copy is archived too.
+        let (root, st, _f) = board_fixture("rs_template");
+        fs::write(last_good_path(&apps_json(&root)), ONE_APP).unwrap();
+        let tpl = r#"{"meta":{"last_updated":""},"applications":[]}"#;
+        fs::write(apps_json(&root), tpl).unwrap();
+        let kept = restore_tracker_sync(&root).unwrap();
+        assert_eq!(fs::read_to_string(st.join(&kept)).unwrap(), tpl);
     }
     #[test]
     fn a_file_that_cannot_be_read_is_not_called_missing_and_is_left_alone() {
