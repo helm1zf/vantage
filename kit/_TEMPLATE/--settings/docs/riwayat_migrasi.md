@@ -625,7 +625,8 @@ kapan izin diminta.
 1. **Replace wholesale** (sistem): `onboarding/first_run.md`. Langkah 0 baru: pakai folder yang dibuat aplikasi; jalur ZIP hanya kalau
    user bilang buka dari ZIP dan tidak ada folder user di samping `_TEMPLATE/`. Langkah 5: cek (`doctor.py`, hanya membaca) dipisah dari
    pemasangan; pemasangan hanya setelah user bilang Ya (atau "Fix with Nova" untuk item itu); Tidak atau tidak menjawab → lanjut dengan
-   input teks, tanpa bertanya lagi di sesi ini.
+   input teks, tanpa bertanya lagi di sesi ini. Tombol "Fix with Nova" di aplikasi bukan izin pasang: hanya memulai pemeriksaan,
+   dan pemasangan tetap menunggu Ya eksplisit di chat untuk item itu.
 2. **Replace wholesale** (sistem): `agents/nova.md`. Folder user tidak lagi dibuat Nova saat setup.
 3. **Replace wholesale** (paket): `CLAUDE.md` di root paket (poin 2: aplikasi sudah membuat folder; ZIP hanya lewat langkah 0).
 4. Tidak ada data user yang diubah: `CLAUDE.md` user, `status.md`, dan semua file di `01_user_documents/` tetap. Jalankan `verify_consistency.py`.

@@ -86,8 +86,10 @@ Dua hal dipisah: **cek** (boleh langsung, tanpa izin) dan **pasang** (opsional, 
    apa yang belum (Python, Pillow, pypdf, python-docx, openpyxl, Chrome/Edge, panjang path). Doctor tidak memasang apa pun.
 2. **Ada yang `ok: false`? Tanya sekali, jelas, sebelum bertindak:** *"Alat buat bikin PDF belum lengkap: <nama alat>.
    Boleh aku pasang? Ini mengunduh dari internet ke komputermu. Jawab Ya atau Tidak."* Tunggu jawabannya.
-   - **Ya** (atau user menekan "Fix with Nova" di aplikasi untuk item itu): pasang hanya item yang disetujui, satu per satu.
-   - **Tidak, atau tidak menjawab:** jangan tanya lagi di sesi ini. Lanjutkan wawancara dengan input teks; PDF ditunda, dan
+   - **Ya** (jawaban eksplisit di chat untuk item yang ditanyakan): pasang hanya item itu, satu per satu.
+   - **Tombol "Fix with Nova" di aplikasi bukan izin pasang.** Tombol itu hanya meminta kamu mulai memeriksa item tersebut dan
+     bertanya. Tetap tanyakan item itu dengan pertanyaan di atas dan tunggu Ya dari user di chat. Tidak ada pemasangan karena tombol saja.
+   - **Tidak, batal, atau tidak menjawab:** jangan tanya lagi di sesi ini. Lanjutkan wawancara dengan input teks; PDF ditunda, dan
      bilang singkat bahwa PDF menunggu alatnya.
 3. **Paket Python (kalau disetujui):** `python3 -m pip install <paket>` (bukan `pip` langsung: chat hanya menjalankan
    `python3`/`python`). Error izin → `pip install --user`; "externally-managed-environment" → `python3 -m venv

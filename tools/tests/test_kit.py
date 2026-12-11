@@ -585,5 +585,25 @@ class FolderAndHandoffRules(unittest.TestCase):
         self.assertIn("tanpa persetujuan user", t)
         self.assertNotIn("bantu pasang Google Chrome", t)
 
+    def test_fix_with_nova_button_is_not_install_consent(self):
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("bukan izin pasang", t)
+        self.assertNotIn('menekan "Fix with Nova" di aplikasi untuk item itu', t)
+        self.assertIn("Tidak ada pemasangan karena tombol saja", t)
+
+    def test_decline_or_cancel_continues_without_nagging(self):
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("**Tidak, batal, atau tidak menjawab:**", t)
+        self.assertIn("jangan tanya lagi di sesi ini", t)
+
+    def test_consent_question_agrees_with_the_app_button(self):
+        ui = open(os.path.join(ROOT, "ui", "features", "f03_doctor.js"), encoding="utf-8").read()
+        self.assertIn("ask before installing anything", ui)
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("Tanya sekali, jelas, sebelum bertindak", t)
+        self.assertIn("Boleh aku pasang?", t)
+        self.assertIn("jawaban eksplisit", t)
+
+
 if __name__ == "__main__":
     unittest.main()
