@@ -20,7 +20,7 @@ exports.TABS = {
     attention: {what:'Needs attention: interview date missing, mark as followed up', checks:[T('data.js',/interview date|draft to Arga/i),T('buttons.js',/followed up|due list|Needs attention/i)], controls:['[data-dismiss]']},
     cards:     {what:'Cards the features add (Needs a look, since last visit) in one area; no Customize bar, Today card or backup card', checks:[T('integration.js',/no page errors|layout|health card|Customize|undefined text|Needs attention/i)], controls:['#btnWReset']},
     steps:     {what:'Getting-started card points at the first step not done (a thin profile = Raka), never "applying with Nova"', checks:[T('realdata.js',/card points|card does not say/)], controls:[]},
-    nodata:    {what:'First screen of a new user: one accent button that opens a chat', checks:[T('firstrun.js',/first screen|first draw/i),T('first_journey.js',/first step|greeting/i),T('report_run.js',/Say hi to Nova|first-journey buttons/i)], controls:['#spGo']},
+    nodata:    {what:'First screen of a new user: one accent button that opens a chat', checks:[T('firstrun.js',/first screen|first draw/i),T('first_journey.js',/first step|greeting|signed out/i),T('report_run.js',/Say hi to Nova|first-journey buttons/i)], controls:['#spGo']},
   }},
   laporan: {title:'Morning report', features:{
     sweep:     {what:'Every button on the tab does something (nothing is a fake button)', checks:[T('deadbtn.js',/laporan\.sweep/)], controls:[]},
