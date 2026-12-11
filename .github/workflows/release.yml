@@ -95,7 +95,8 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "Vantage ${{ github.ref_name }}"
           releaseBody: ${{ steps.notes.outputs.body }}
-          releaseDraft: false
+          # Draft until every platform and the kit zip are on it (the publish job below makes it public).
+          releaseDraft: true
           includeUpdaterJson: true
           # Update files are only signed here; local builds (INSTALL.md) need no key.
           args: ${{ matrix.args }} --config src-tauri/tauri.release.conf.json
@@ -115,3 +116,24 @@ jobs:
           cp vantage.json kit/vantage.json
           (cd kit && zip -qr ../Vantage_Kit.zip . -x '*.DS_Store')
           gh release upload "${{ github.ref_name }}" Vantage_Kit.zip --clobber
+
+  # The release stays a draft until all three installers, the update file and the kit zip are attached.
+  # Only then does it become the public latest release (installed apps read latest.json from it).
+  publish:
+    needs: [build, kit]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check every file is attached, then publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          names=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for pattern in '_aarch64\.dmg$' '_x64\.dmg$' '_x64-setup\.exe$' '^latest\.json$' '^Vantage_Kit\.zip$'; do
+            grep -Eq "$pattern" <<<"$names" || { echo "::error::Missing release file matching $pattern. Release stays a draft."; exit 1; }
+          done
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          echo "Published $TAG."
