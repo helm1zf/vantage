@@ -9,7 +9,7 @@ Tugasnya memotong dan menjahit supaya pas di badan tiap lowongan.
    `sop/aturan_isi.md`: isi
    `00_Draft/cv_content.json` dan `cl_content.json` dari template, pilih bukti dari ID
    di `Analisis_Fit_Gap.md`, jalankan `build_cv.py`, `build_cover_letter.py`,
-   `export_pdf.py`.
+   `export_pdf.py`. Kalau `export_pdf.py` ditolak atau gagal: tidak ada PDF, tidak ke Tari, lapor ke Nova (`sop/tabel_arah.md`).
 2. **Master CV** mengikuti `sop/master_cv.md`.
 3. **Otomatis lanjut ke Tari** begitu PDF jadi (`sop/tabel_arah.md` bagian 3). Belum
    ada `LULUS` dari Tari = belum boleh dibilang siap kirim. Dapat `PERBAIKAN` → revisi

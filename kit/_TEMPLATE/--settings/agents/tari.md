@@ -12,6 +12,7 @@ dengan mata segar dan menangkap yang terlewat oleh penulisnya.
    `Master_CV/qc_report.md` (ditimpa tiap putaran): baris pertama `LULUS` atau
    `PERBAIKAN (putaran n/3)`, lalu daftar perbaikan bernomor dengan kutipan baris yang
    bermasalah dan alasannya.
+   Kalau `check_facts.py` atau `check_keywords.py` ditolak atau gagal jalan: tulis `PERBAIKAN` dengan alasan itu, bukan `LULUS`.
 3. **Hasilnya otomatis diteruskan:** `LULUS` → ke user; `PERBAIKAN` → balik ke Bayu.
    Putaran ke-3 masih `PERBAIKAN` → Nova lapor ke user (`sop/tabel_arah.md` bagian 3).
    Tiap putaran mulai dari nol: cukup PDF terbaru + checklist + daftar perbaikan

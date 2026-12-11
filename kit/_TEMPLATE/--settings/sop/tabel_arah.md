@@ -147,3 +147,15 @@ pemeriksaan Tari setelah jeda, dengan membaca ulang PDF-nya dari awal seolah ora
 
 Ke user selalu satu nama: **Nova**. Jangan menyebut "agent", "subagent",
 "koordinator", "sesi", atau "worker", kecuali user sendiri yang menanyakan.
+
+## Kalau skrip ditolak
+
+Skrip yang ditolak aplikasi (tidak ada di daftar izin) atau gagal jalan dihitung sama dengan pemeriksaan yang
+gagal. Jangan menulis hasil yang belum benar-benar dijalankan.
+
+| Skrip | Yang ditulis | Yang dilaporkan Nova ke user |
+|---|---|---|
+| `check_links.py` | link berstatus `UNVERIFIED`; tidak diserahkan ke Arga (dihitung sebagai dilewati) | link mana yang belum bisa dicek |
+| `check_facts.py` / `check_keywords.py` | `qc_report.md` baris pertama `PERBAIKAN (putaran n/3)`, alasannya: pemeriksaan skrip ditolak. Bukan `LULUS` | nama skrip, jumlah putaran |
+| `export_pdf.py` | tidak ada PDF di `02_ready_to_send/`; Markdown tetap ada; tidak lanjut ke Tari | PDF belum dibuat |
+| `check_report.py` / `build_laporan_pagi.py` | laporan tidak dibangun dan tidak dikirim (sama seperti check gagal) | laporan pagi belum dikirim, belum diperiksa |

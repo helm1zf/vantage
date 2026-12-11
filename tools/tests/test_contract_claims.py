@@ -147,5 +147,95 @@ class ShellScriptsExist(unittest.TestCase):
                 self.assertTrue(os.path.isfile(os.path.join(SCRIPTS, name)))
 
 
+class ScriptInventory(unittest.TestCase):
+    """script_inventory.json is the one list of kit scripts the SOPs call (and the app calls). These checks keep it true."""
+
+    INV = os.path.join(SCRIPTS, "script_inventory.json")
+    # Known exception to the ./--settings/scripts/ call form: build_tracker.py lives in the tracker folder.
+    OUTSIDE_RULE_FORM = {"build_tracker.py"}
+
+    @classmethod
+    def setUpClass(cls):
+        with open(cls.INV, encoding="utf-8") as f:
+            cls.inv = json.load(f)
+        cls.entries = {e["nama"]: e for e in cls.inv["skrip"]}
+
+    def test_classes_and_fields_are_known(self):
+        for e in self.inv["skrip"]:
+            with self.subTest(skrip=e["nama"]):
+                self.assertIn(e["kelas"], {"chat", "dev", "lib"})
+                self.assertIsInstance(e["bentuk"], list)
+                self.assertIsInstance(e["sop"], list)
+                self.assertIsInstance(e["dipanggil_app"], bool)
+
+    def test_every_script_named_in_an_sop_is_in_the_inventory(self):
+        named = set()
+        for path in (p for p in kit_text_files() if p.endswith(".md")):
+            named.update(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*\.py)\b", read(path)))
+        missing = sorted(named - set(self.entries))
+        self.assertEqual(missing, [], "named in kit .md but not in script_inventory.json")
+
+    def test_every_inventory_script_exists_where_it_says(self):
+        for e in self.inv["skrip"]:
+            with self.subTest(skrip=e["nama"]):
+                self.assertTrue(os.path.isfile(os.path.join(TEMPLATE, e["lokasi"], e["nama"])),
+                                f"{e['nama']} not at {e['lokasi']}")
+
+    def test_every_sop_path_in_the_inventory_exists(self):
+        for e in self.inv["skrip"]:
+            for sop in e["sop"]:
+                with self.subTest(skrip=e["nama"], sop=sop):
+                    self.assertTrue(os.path.isfile(os.path.normpath(os.path.join(SETTINGS, sop))), sop)
+
+    def test_chat_calls_use_the_form_the_app_rule_allows(self):
+        for e in self.inv["skrip"]:
+            if e["kelas"] != "chat" or e["nama"] in self.OUTSIDE_RULE_FORM:
+                continue
+            for call in e["bentuk"]:
+                with self.subTest(skrip=e["nama"], call=call):
+                    self.assertTrue(call.startswith("python3 ./--settings/scripts/" + e["nama"]), call)
+
+    def test_the_known_exception_is_still_the_only_one(self):
+        odd = [e["nama"] for e in self.inv["skrip"] if e["kelas"] == "chat" and e["bentuk"]
+               and not e["bentuk"][0].startswith("python3 ./--settings/scripts/")]
+        self.assertEqual(sorted(odd), sorted(self.OUTSIDE_RULE_FORM))
+
+
+class RefusalFallbacks(unittest.TestCase):
+    """When the app refuses a script (or it fails), every SOP writes the same outcome: no unverified result, no PERBAIKAN-as-LULUS, no PDF, no sent report."""
+
+    TABLE = os.path.join(SETTINGS, "sop", "tabel_arah.md")
+
+    def test_one_table_defines_the_refusal_outcomes(self):
+        text = read(self.TABLE)
+        self.assertIn("## Kalau skrip ditolak", text)
+        for name in ("check_links.py", "check_facts.py", "check_keywords.py", "export_pdf.py",
+                     "check_report.py", "build_laporan_pagi.py"):
+            with self.subTest(skrip=name):
+                self.assertIn(f"`{name}`", text)
+        self.assertIn("`UNVERIFIED`", text)
+        self.assertIn("`PERBAIKAN (putaran n/3)`", text)
+
+    def test_the_table_only_names_scripts_in_the_inventory(self):
+        with open(os.path.join(SCRIPTS, "script_inventory.json"), encoding="utf-8") as f:
+            inv = {e["nama"] for e in json.load(f)["skrip"]}
+        named = set(re.findall(r"`([a-z_]+\.py)`", read(self.TABLE)))
+        self.assertTrue(named <= inv, sorted(named - inv))
+
+    def test_each_agent_card_points_to_its_outcome(self):
+        cases = {
+            os.path.join(SETTINGS, "agents", "sinta.md"): ("`check_links.py` ditolak", "UNVERIFIED"),
+            os.path.join(SETTINGS, "agents", "tari.md"): ("`check_facts.py` atau `check_keywords.py` ditolak", "bukan `LULUS`"),
+            os.path.join(SETTINGS, "agents", "bayu.md"): ("`export_pdf.py` ditolak", "tidak ada PDF"),
+            os.path.join(SETTINGS, "sop", "laporan_pagi.md"): ("Skrip yang ditolak", "tidak dikirim"),
+        }
+        for path, (phrase, outcome) in cases.items():
+            with self.subTest(file=os.path.basename(path)):
+                text = read(path)
+                self.assertIn(phrase, text)
+                self.assertIn(outcome, text)
+                self.assertIn("tabel_arah.md", text)
+
+
 if __name__ == "__main__":
     unittest.main()

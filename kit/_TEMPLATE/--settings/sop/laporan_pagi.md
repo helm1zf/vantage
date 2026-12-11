@@ -5,7 +5,7 @@
 `YYYY-MM-DD_Laporan_Pagi.json` (salinan `templates/laporan_pagi/content.json`). Builder
 `scripts/build_laporan_pagi.py` membuat semuanya dari JSON itu: PDF (5 rekomendasi per halaman; mulai 4 rekomendasi, bagian lain di halaman sesudahnya), `00_README.md`
 (bagian dan tabel tetap), dan pesan Inbox. **`00_README.md` tidak pernah ditulis tangan.**
-Sebelum membangun, builder menjalankan `scripts/check_report.py`; gagal = tidak ada yang dikirim.
+Sebelum membangun, builder menjalankan `scripts/check_report.py`; gagal = tidak ada yang dikirim. Skrip yang ditolak aplikasi atau gagal jalan: sama, tidak dikirim (`sop/tabel_arah.md`, bagian Kalau skrip ditolak).
 
 **Siapa:** Sinta mencari, menyaring, dan mengisi bagian pencarian; Arga menganalisis penuh dan
 mengisi rekomendasi; Nova mengisi "perlu aksi kamu" dan "fokus hari ini", membangun, lalu mengirim.
