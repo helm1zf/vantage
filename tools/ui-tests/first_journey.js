@@ -29,5 +29,13 @@ async function open(logged_in){
  await p.evaluate(()=>{ nova.cli={installed:true,logged_in:true}; novaOpenIfReady(); }); await p.waitForTimeout(700);
  t(await dockShown(p),'signed in: Nova opens after the tutorial as before');
  await p.close(); await r.b.close();
+ r=await launch({reports:false,scan:{report_text:'',apps:[],inbox:[],mat_items:[],materials:0,raw_facts_kb:0},extra:{nova_status:{installed:true,logged_in:true}}}); p=r.p;
+ await p.waitForFunction(()=>nova.cli?.logged_in, null, {timeout:3000});
+ const firstStep=p.locator('.hero-act [data-chat="nova"]');
+ t(/say hi/i.test(await firstStep.innerText()),'the visible first step changes to Say hi when the connection check finishes');
+ await firstStep.click();
+ t(/I just set up Vantage/i.test(await p.locator('.nwin[data-nwin="nova"] .nw-ta').inputValue()),'clicking the visible first step fills the Nova draft');
+ t(await p.evaluate(()=>!window.__calls.some(c=>c.cmd==='nova_send')),'the greeting waits for the user to send it');
+ await p.close(); await r.b.close();
  console.log(bad?('FAILED '+bad+' (passed '+ok+')'):('first_journey: all '+ok+' checks passed')); process.exit(bad?1:0);
 })();

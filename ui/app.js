@@ -248,6 +248,14 @@ function heroAct(n){
   const signIn = n === 0 && !heroReady();
   return `<div class="hero-act"><button class="btn primary" data-chat="${chat}" data-draft="1" data-say="${esc(first)}">${signIn ? ft("Sign in to Nova", "Bei Nova anmelden", "Masuk ke Nova") : label}</button></div>`;
 }
+function refreshDashboardNovaStep(){
+  if (state.view !== "dash") return;
+  const step = document.querySelector('.hero-act [data-chat="nova"]');
+  if (!step || !!step.dataset.say === heroReady()) return;
+  const focused = document.activeElement === step;
+  step.parentElement.outerHTML = heroAct(0);
+  if (focused) document.querySelector('.hero-act [data-chat="nova"]')?.focus();
+}
 // Hero: the onboarding stepper while setup is incomplete (afterwards the number strip below takes its place).
 function hero(d, apps, p){
   const names = ["Setup","Profile","Applications","Interview"];

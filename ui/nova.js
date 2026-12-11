@@ -106,7 +106,11 @@ async function novaUiLoad(){
 }
 function novaUiSave(){ invoke("prefs_set", {root:folder, key:"nova_ui", value:nova.ui}).catch(() => {}); }
 // Repaint wherever the chat is shown: the full-screen view, or the dock windows and the embedded chats on the pages.
-function novaRefresh(id){ if (state.view === "nova") novaRender(); else if (typeof dockRefresh === "function") dockRefresh(id); }
+function novaRefresh(id){
+  refreshDashboardNovaStep();
+  if (state.view === "nova") novaRender();
+  else if (typeof dockRefresh === "function") dockRefresh(id);
+}
 const novaSt = (id) => nova.chats[id] || (nova.chats[id] = {msgs:null, run:null, unread:false});
 
 // ---- Files in the chat, like a messenger: drop a file ON a chat, paste a picture, or press the paper clip.
