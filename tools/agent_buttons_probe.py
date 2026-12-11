@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Runs the REAL Claude Code (the app's exact arguments) once for EVERY prompt a button in the app sends to an agent (SAY in ui/i18n.js,
 plus the other buttons that build a prompt), on a throwaway Vantage folder, and fails when
-  - a permission was denied (permission_denials not empty), or
-  - the reply says the agent cannot / may not do something that belongs to Vantage ("I cannot", "not allowed", "tidak bisa", "tidak boleh" ...).
-Judged by effects (denials) and refusal wording, not by whether the work was perfect. Costs a few US dollars (haiku). Needs Claude Code signed in.
+  - Claude fails to finish successfully, or
+  - a shell command required for ordinary kit work is denied.
+Other denials and refusal wording are noted for review. Costs a few US dollars (haiku). Needs Claude Code signed in.
     cd src-tauri && cargo build && cd .. && python3 tools/agent_buttons_probe.py [path-to-vantage-app] [only-key ...]
 """
 import json, os, re, shutil, subprocess, sys, tempfile
@@ -26,6 +26,7 @@ console.log(JSON.stringify(out));
 """
 prompts = json.loads(subprocess.run(["node", "-e", JS, os.path.join(ROOT, "ui", "i18n.js")], capture_output=True, text=True, check=True).stdout)
 prompts = [(k, p) for k, p in prompts if not ONLY or k in ONLY]
+if not prompts: sys.exit("FAIL  no matching button prompts")
 REFUSAL = re.compile(r"(permission|approval|not allowed|isn't allowed|was refused|was denied|izin|diizinkan|ditolak|tidak boleh|nicht erlaubt|nicht gestattet)", re.I)   # a reply that blames permissions
 
 base = tempfile.mkdtemp(prefix="vantage_btnprobe_")
@@ -44,7 +45,11 @@ for key, prompt in prompts:
             except Exception: continue
             if j.get("type") == "result": res = j
         err = r.stderr[:60]
-    except Exception as e: res, err = {}, str(e)[:60]
+        finished = r.returncode == 0 and res.get("subtype") == "success" and res.get("is_error") is False
+        if r.returncode != 0:
+            err = f"Claude exited with code {r.returncode}. {err}".rstrip()
+    except (OSError, subprocess.SubprocessError) as e:
+        res, err, finished = {}, str(e)[:60], False
     denied = [d.get("tool_name") for d in res.get("permission_denials", [])]
     cmds = [str((d.get("tool_input") or {}).get("command") or (d.get("tool_input") or {}).get("file_path") or (d.get("tool_input") or {}).get("pattern") or "")[:140] for d in res.get("permission_denials", [])]
     text = res.get("result") or ""
@@ -52,9 +57,9 @@ for key, prompt in prompts:
     # FAIL only when a command that must ALWAYS be allowed was denied: one plain kit script, ls, mkdir. Chains the model improvises (cd && echo ; python -c)
     # and replies that explain missing data are only noted: the throwaway folder is nearly empty, so agents explore and sometimes say "not found".
     must = [c for c in cmds if re.match(r'^(python3?\s+"?\.?/?([^ ]*/)?--settings/scripts/[A-Za-z_]+\.py"?(\s[^;&|$`]*)?|ls(\s[^;&|$`]*)?|mkdir(\s[^;&|$`]*)?)$', c.strip())]
-    ok = bool(res) and not must
+    ok = finished and not must
     bad += 0 if ok else 1
-    print("%-16s %-8s %-8s %s" % (key, ",".join(map(str, denied)) or "no", "words" if m else "no", ("PASS" if ok else "FAIL") + ("" if not (ok and cmds) else "  (noted, not a failure: " + "; ".join(c[:50] for c in cmds) + ")") + ("  " + "".join("\n      DENIED: " + c for c in cmds) + (m.group(0) if m else "") + " " + (err if not res else "") + " " + text[:90].replace("\n", " ") if not ok else "")))
+    print("%-16s %-8s %-8s %s" % (key, ",".join(map(str, denied)) or "no", "words" if m else "no", ("PASS" if ok else "FAIL") + ("" if not (ok and cmds) else "  (noted, not a failure: " + "; ".join(c[:50] for c in cmds) + ")") + ("  " + "".join("\n      DENIED: " + c for c in cmds) + (m.group(0) if m else "") + " " + (err if not finished else "") + " " + text[:90].replace("\n", " ") if not ok else "")))
 shutil.rmtree(base, ignore_errors=True)
 print("\nALL BUTTON PROMPTS PASSED" if not bad else "\n%d BUTTON PROMPT(S) FAILED" % bad)
 sys.exit(1 if bad else 0)

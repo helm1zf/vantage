@@ -32,6 +32,18 @@ exports.launch = async function(opts={}){
       case 'app_update_check': { const v=window.__extra&&window.__extra.app_update_check; if(v&&v.__throw) throw v.__throw; return v||{configured:true,available:false,current:o.ver}; } case 'update_info': { const v=window.__extra&&window.__extra.update_info; if(v&&v.__throw) throw v.__throw; return v||{source:'github',current:'',latest:'',entries:[]}; }
       case 'release_notes': return []; case 'user_labels': return ['Pengguna']; case 'find_users': return (window.__extra&&window.__extra.find_users)||{users:[]};
       default: { const v=window.__extra&&window.__extra[cmd]; if(v&&v.__throw) throw v.__throw; return v!==undefined?v:null; } }}}, event:{listen:(n,f)=>{window.__h[n]=f;}}}; }, Object.assign({ver:require('../../package.json').version}, opts));
-  await p.goto(require('url').pathToFileURL(path.resolve(__dirname,'../../ui/index.html')).href); await p.waitForTimeout(1300);
+  const uiRoot = path.resolve(__dirname, '../../ui');
+  let url = require('url').pathToFileURL(path.join(uiRoot, 'index.html')).href;
+  if (opts.desktopCsp) {
+    const policy = require('../../src-tauri/tauri.conf.json').app.security.csp;
+    const csp = Object.entries(policy).map(([name, value]) => name + ' ' + value).join('; ');
+    url = 'http://tauri.localhost/index.html';
+    await p.route('http://tauri.localhost/**', async route => {
+      const file = path.resolve(uiRoot, '.' + decodeURIComponent(new URL(route.request().url()).pathname));
+      if (!file.startsWith(uiRoot + path.sep)) return route.abort();
+      await route.fulfill({ path: file, headers: { 'Content-Security-Policy': csp } });
+    });
+  }
+  await p.goto(url); await p.waitForTimeout(1300);
   return {b,p,errs};
 };

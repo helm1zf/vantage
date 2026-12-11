@@ -1,6 +1,7 @@
 """Static guards for code that only a Windows PC would reveal (CLAUDE.md: three platforms).
 A console program started without CREATE_NO_WINDOW flashes a black window for every call on Windows."""
-import os, re, unittest
+import json, os, re, unittest
+from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, "src-tauri", "src")
 CONSOLE = ("powershell", "where", "curl", "cmd", "schtasks", "reg", "taskkill", "wscript", "py", "python", "python3", "tar", "unzip", "icacls")
@@ -28,6 +29,20 @@ class WindowsConsole(unittest.TestCase):
             if f.endswith(".rs") and f != "pyfind.rs":
                 t = open(os.path.join(SRC, f), encoding="utf-8").read()
                 self.assertNotIn('"/opt/homebrew/bin/python3"', t.split("#[cfg(test)]")[0].replace("script_rules", ""), f + " has its own Python candidate list")
+
+class RendererPolicy(unittest.TestCase):
+    def test_desktop_renderer_only_loads_bundled_scripts_and_local_ipc(self):
+        config = Path(ROOT) / "src-tauri"
+        base = json.loads((config / "tauri.conf.json").read_text())
+        release = json.loads((config / "tauri.release.conf.json").read_text())
+        policy = base["app"]["security"]["csp"]
+        self.assertIsInstance(policy, dict)
+        self.assertEqual(policy["default-src"], "'none'")
+        self.assertEqual(policy["script-src"], "'self'")
+        self.assertEqual(set(policy["connect-src"].split()), {"ipc:", "http://ipc.localhost"})
+        for key in ("object-src", "base-uri", "form-action", "frame-ancestors"):
+            self.assertEqual(policy[key], "'none'")
+        self.assertNotIn("csp", release.get("app", {}).get("security", {}))
 
 if __name__ == "__main__":
     unittest.main()
