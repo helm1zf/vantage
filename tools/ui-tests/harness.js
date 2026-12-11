@@ -31,6 +31,7 @@ exports.launch = async function(opts={}){
       case 'existing_dirs': return (window.__extra&&window.__extra.existing_dirs)||(args&&args.paths)||[]; case 'fingerprint': return 'x'; case 'user_photo': return '';
       case 'app_update_check': { const v=window.__extra&&window.__extra.app_update_check; if(v&&v.__throw) throw v.__throw; return v||{configured:true,available:false,current:o.ver}; } case 'update_info': { const v=window.__extra&&window.__extra.update_info; if(v&&v.__throw) throw v.__throw; return v||{source:'github',current:'',latest:'',entries:[]}; }
       case 'release_notes': return []; case 'user_labels': return ['Pengguna']; case 'find_users': return (window.__extra&&window.__extra.find_users)||{users:[]};
+      case 'restore_tracker': { const v=window.__extra&&window.__extra.restore_tracker; if(v&&v.__throw) throw v.__throw; if(window.__extra&&window.__extra.heal) window.__extra.scanByPath=JSON.parse(JSON.stringify(window.__extra.heal)); return v!==undefined?v:null; }
       default: { const v=window.__extra&&window.__extra[cmd]; if(v&&v.__throw) throw v.__throw; return v!==undefined?v:null; } }}}, event:{listen:(n,f)=>{window.__h[n]=f;}}}; }, Object.assign({ver:require('../../package.json').version}, opts));
   const uiRoot = path.resolve(__dirname, '../../ui');
   let url = require('url').pathToFileURL(path.join(uiRoot, 'index.html')).href;

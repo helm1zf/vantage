@@ -27,6 +27,7 @@
     document.querySelector(".board").classList.toggle("selmode", F.sel);
   }
   async function moveAll(){
+    if (window.trackerMoveRefused && window.trackerMoveRefused()) return;
     const ids = [...F.picked];
     const to = await dialog({title:ft("Move selected", "Auswahl verschieben", "Pindahkan yang dipilih"), text:ft(`${ids.length} applications get the same new status.`, `${ids.length} Bewerbungen bekommen denselben neuen Status.`, `${ids.length} lamaran mendapat status baru yang sama.`), select:["Accepted", "Rejected", "Withdrawn", "No Response", "Applied", "Interview R1", "Offer"], ok:ft("Move", "Verschieben", "Pindahkan")});
     if (!to) return;

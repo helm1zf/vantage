@@ -430,6 +430,12 @@ function inRange(a, r){
 // applications.json could not be read: say so (and what the app did about it) instead of showing an empty or guessed tracker.
 function appsProblemBanner(d){
   if (d.apps_problem === "restored") return `<div class="fbanner warn" id="appsProblem">${ft("The tracker file is damaged. Showing the last good copy: changes made since then may be missing.", "Die Tracker-Datei ist beschädigt. Angezeigt wird die letzte gute Kopie: neuere Änderungen fehlen eventuell.", "File tracker rusak. Yang tampil adalah salinan terakhir yang baik; perubahan terbaru mungkin hilang.")} <button class="btn" id="btnTrackerRestore">${ft("Restore the last good copy", "Letzte gute Kopie wiederherstellen", "Pulihkan salinan terakhir yang baik")}</button></div>`;
+  // The file is missing or empty but a valid copy is kept: the cards on the board come from that copy, and the restore button makes it the file again.
+  if (d.apps_problem === "missing_copy") return `<div class="fbanner warn" id="appsProblem">${ft("The tracker file is missing or empty. The cards shown come from the last good copy. Restore it to edit applications again; moving is paused until then.", "Die Tracker-Datei fehlt oder ist leer. Die angezeigten Karten stammen aus der letzten guten Kopie. Stelle sie wieder her, um Bewerbungen wieder zu bearbeiten; Verschieben ist bis dahin pausiert.", "File tracker hilang atau kosong. Kartu yang tampil berasal dari salinan terakhir yang baik. Pulihkan agar bisa mengubah lamaran lagi; memindahkan dijeda sampai itu dilakukan.")} <button class="btn" id="btnTrackerRestore">${ft("Restore the last good copy", "Letzte gute Kopie wiederherstellen", "Pulihkan salinan terakhir yang baik")}</button></div>`;
+  // The tracker file is gone and there is no copy. The cards come from the other sources (folders, Excel tracker), so say that, not "folders only".
+  if (d.apps_problem === "missing") return `<div class="fbanner warn" id="appsProblem">${ft("The tracker file (applications.json) is missing. The cards shown come from your other sources (folders and the Excel tracker). Moving is paused. If you moved or deleted it by mistake, put it back in 01_user_documents/--usersettings.", "Die Tracker-Datei (applications.json) fehlt. Die Karten stammen aus anderen Quellen (Ordnern und dem Excel-Tracker). Verschieben ist pausiert. Wenn du sie versehentlich verschoben oder gelöscht hast, lege sie zurück in 01_user_documents/--usersettings.", "File tracker (applications.json) tidak ada. Kartu yang tampil berasal dari sumber lain (folder dan tracker Excel). Memindahkan dijeda. Kalau tidak sengaja dipindah atau dihapus, kembalikan ke 01_user_documents/--usersettings.")}</div>`;
+  // The file exists but the OS refuses to read it (locked, access denied, a folder in its place). Never offer restore here: it could replace a good file.
+  if (d.apps_problem === "unreadable") return `<div class="fbanner warn" id="appsProblem">${ft("Vantage cannot read applications.json right now. Another program, OneDrive or antivirus may be using it. Moving is paused. Close the other program, wait for sync to finish, then check again.", "Vantage kann applications.json gerade nicht lesen. Ein anderes Programm, OneDrive oder der Virenschutz nutzt sie eventuell. Verschieben ist pausiert. Schließe das andere Programm, warte, bis die Synchronisierung fertig ist, und prüfe dann erneut.", "Vantage tidak bisa membaca applications.json sekarang. Program lain, OneDrive, atau antivirus mungkin sedang memakainya. Memindahkan dijeda. Tutup program lain, tunggu sinkronisasi selesai, lalu periksa lagi.")} <button class="btn" id="btnTrackerRetry">${ft("Check again", "Erneut prüfen", "Periksa lagi")}</button></div>`;
   if (d.apps_problem === "damaged") return `<div class="fbanner warn" id="appsProblem">${ft("The tracker file is damaged and there is no good copy. The list below is only what the app could find in your folders.", "Die Tracker-Datei ist beschädigt und es gibt keine gute Kopie. Die Liste unten zeigt nur, was die App in Ihren Ordnern fand.", "File tracker rusak dan tidak ada salinan yang baik. Daftar di bawah hanya yang ditemukan aplikasi di foldermu.")} <button class="btn" data-chat="lamaran" data-send="1" data-agent="arga" data-say="${esc(say("repairTracker"))}">${ft("Ask Arga to repair it", "Arga um Reparatur bitten", "Minta Arga memperbaikinya")}</button></div>`;
   return "";
 }
@@ -1958,8 +1964,20 @@ async function restoreTracker(){
 document.addEventListener("click", (e) => {
   const iv = e.target.closest && e.target.closest("[data-ivdate]");
   if (iv){ e.preventDefault(); askInterviewDate(iv.dataset.ivdate, iv.dataset.ivwho || ""); return; }
-  if (e.target.closest && e.target.closest("#btnTrackerRestore")){ e.preventDefault(); restoreTracker(); }
+  if (e.target.closest && e.target.closest("#btnTrackerRestore")){ e.preventDefault(); restoreTracker(); return; }
+  if (e.target.closest && e.target.closest("#btnTrackerRetry")){ e.preventDefault(); state.sig = null; refresh(true); }
 });
+// While applications.json cannot be read, the backend refuses every move. Moves are paused in the UI too (drag, bulk, Sent/Interview
+// dialog), but the cards stay visible and clickable so the user can still read them.
+const TRACKER_MOVE_BLOCKS = ["missing", "missing_copy", "unreadable"];
+function trackerBlocksMove(){ return !!(state.data && TRACKER_MOVE_BLOCKS.includes(state.data.apps_problem)); }
+function trackerMoveRefused(){
+  if (!trackerBlocksMove()) return false;
+  toast(ft("Moving is paused until applications.json can be read again. Nothing was changed.", "Verschieben ist pausiert, bis applications.json wieder gelesen werden kann. Es wurde nichts geändert.", "Memindahkan dijeda sampai applications.json bisa dibaca lagi. Tidak ada yang diubah."));
+  return true;
+}
+window.trackerBlocksMove = trackerBlocksMove;
+window.trackerMoveRefused = trackerMoveRefused;
 
 // A request from a button (Update Master CV, Prepare interview, Morning report, …): open the Nova tab on the chat that
 // does that work with the request ready in its input. Nothing is sent until the user presses Send.
@@ -2176,7 +2194,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("draw
 let drag = null;
 const colAt = (x, y) => { const el = document.elementFromPoint(x, y); return el ? el.closest(".col[data-col]") : null; };
 $("view").addEventListener("pointerdown", (e) => {
-  if (!(state.view === "pipeline" || state.view === "apps") || getAppsMode() !== "board" || e.button !== 0 || !invoke) return;
+  if (!(state.view === "pipeline" || state.view === "apps") || getAppsMode() !== "board" || e.button !== 0 || !invoke || trackerBlocksMove()) return;
   const c = e.target.closest(".card[data-id]"); if (!c || !c.dataset.id) return;
   drag = {el:c, id:c.dataset.id, x:e.clientX, y:e.clientY, ghost:null, from:c.closest(".col").dataset.col};
 });
@@ -2203,6 +2221,7 @@ document.addEventListener("pointerup", (e) => {
   if (col && col.dataset.col !== d.from) moveApp(d.id, d.from, col.dataset.col);
 });
 async function moveApp(id, from, to){
+  if (trackerMoveRefused()) return;
   const a = (state.data.apps || []).find(x => String(x.id) === String(id)); if (!a) return;
   const note = dt("note");
   let status = null;
