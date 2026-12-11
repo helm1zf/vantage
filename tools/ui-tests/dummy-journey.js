@@ -56,7 +56,8 @@ async function journey(){
     await chat('nova').locator('[data-nw=login]').click();
     await p.evaluate(s => {
       __extra.nova_status = s;
-      __h['nova-login-done']({payload:{code:0}});
+      const {attemptId} = __calls.filter(c => c.cmd === 'nova_login').at(-1).args;
+      __h['nova-login-done']({payload:{code:0, attemptId}});
     }, ready);
     await chat('nova').locator('.nw-ta').waitFor();
     console.log('PASS Installed and connected the simulated Claude account.');

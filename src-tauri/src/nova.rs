@@ -177,25 +177,29 @@ pub async fn nova_install() -> Result<String, String> {
 
 // Claude Code's own sign-in (it opens the Claude login page in the browser). Its messages are forwarded as
 // "nova-login" events so the page can show a link if the browser does not open by itself. When the login command ends,
-// "nova-login-done" {code} says how it ended (0 = finished); the page then reads nova_status to see whether the sign-in took.
+// "nova-login-done" says how it ended. Both events carry the attempt ID so a late exit cannot affect a newer attempt.
 #[tauri::command]
-pub fn nova_login(app: AppHandle) -> Result<(), String> {
+pub fn nova_login(app: AppHandle, attempt_id: Option<String>) -> Result<(), String> {
     let bin = find_claude().ok_or("Claude Code is not installed yet.")?;
     let mut child = claude_cmd(&bin).args(["auth", "login", "--claudeai"])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| start_error(&e))?;
     for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
         let app = app.clone();
+        let attempt_id = attempt_id.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                let _ = app.emit_to("main", "nova-login", line);
+                let _ = match &attempt_id {
+                    Some(id) => app.emit_to("main", "nova-login", serde_json::json!({"attemptId": id, "line": line})),
+                    None => app.emit_to("main", "nova-login", line),
+                };
             }
         });
     }
     let done = app.clone();
     std::thread::spawn(move || {
         let code = child.wait().ok().and_then(|s| s.code());
-        let _ = done.emit_to("main", "nova-login-done", serde_json::json!({"code": code}));
+        let _ = done.emit_to("main", "nova-login-done", serde_json::json!({"attemptId": attempt_id, "code": code}));
     });
     Ok(())
 }

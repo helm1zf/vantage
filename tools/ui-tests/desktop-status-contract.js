@@ -34,7 +34,8 @@ async function expectLoginExit(page, code, status) {
   const handled = await page.evaluate(({code, status}) => {
     __extra.nova_status = status;
     if (!__h['nova-login-done']) return false;
-    __h['nova-login-done']({payload:{code}});
+    const attemptId = __calls.filter(c => c.cmd === 'nova_login').at(-1)?.args?.attemptId;
+    __h['nova-login-done']({payload:{code, attemptId}});
     return true;
   }, {code, status});
   assert.ok(handled, 'UI does not handle nova-login-done');

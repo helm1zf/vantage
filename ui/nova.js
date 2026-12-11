@@ -539,9 +539,10 @@ async function novaCheckLogin(attempt, finished){
 async function novaLogin(){
   if (novaLoginAttempt) return;
   nova.login = null;
-  const attempt = {until:Date.now() + 5 * 60 * 1000, timer:0};
+  const id = crypto.getRandomValues(new Uint32Array(4)).join("-");
+  const attempt = {id, until:Date.now() + 5 * 60 * 1000, timer:0};
   novaLoginAttempt = attempt;
-  try { await invoke("nova_login"); } catch (e){
+  try { await invoke("nova_login", {attemptId:attempt.id}); } catch (e){
     if (novaLoginAttempt === attempt){ novaLoginAttempt = null; toast(friendlyError(e)); }
     return;
   }
@@ -549,11 +550,12 @@ async function novaLogin(){
   toast("Claude's sign-in page opens in your browser.");
   attempt.timer = setInterval(() => novaCheckLogin(attempt, false), 3000);
 }
-if (T && T.event) T.event.listen("nova-login-done", () => {
-  if (novaLoginAttempt) novaCheckLogin(novaLoginAttempt, true);
+if (T && T.event) T.event.listen("nova-login-done", e => {
+  if (novaLoginAttempt && e.payload?.attemptId === novaLoginAttempt.id) novaCheckLogin(novaLoginAttempt, true);
 });
 if (T && T.event) T.event.listen("nova-login", (e) => {
-  const url = (String(e.payload || "").match(/https:\/\/\S+/) || [])[0];
+  if (!novaLoginAttempt || e.payload?.attemptId !== novaLoginAttempt.id) return;
+  const url = (String(e.payload.line || "").match(/https:\/\/\S+/) || [])[0];
   if (url){ nova.login = `If no browser opened: [open Claude's sign-in page](${url})`; novaRefresh(); }
 });
 
@@ -562,8 +564,8 @@ const novaLine = (m) => `[${novaDay(m.at)} ${novaTime(m.at)}] ${m.role === "user
 
 // The end of the conversation, for a fresh session (first message of the day, or after a long session).
 // The end of the earlier conversation (without errors and app notes), so a new day or a long pause forgets nothing.
-function novaRecap(msgs){
-  const recent = msgs.slice(-21, -1).filter(m => m.role !== "app" && !m.error);
+function novaRecap(msgs, current){
+  const recent = msgs.filter(m => m !== current).slice(-20).filter(m => m.role !== "app" && !m.error);
   if (!recent.length) return "";
   let t = recent.map(novaLine).join("\n");
   if (t.length > 6000) t = t.slice(-6000);
@@ -604,13 +606,18 @@ async function novaSend(say, opts){
   // Who answers: a button or a named member goes straight to that member's own session; the rest goes to the chat's own agent (Nova for the group).
   const direct = opts.agent !== undefined ? opts.agent : (c.group ? novaRoute(text) : "");
   const agent = direct || c.agent, skey = c.id + (direct ? "_" + direct : "");
-  const m = {role:"user", text, at:Date.now()};
-  if (files.length) m.files = files;
-  st.msgs.push(m); novaKeep(c.id, m);
+  const previous = say === undefined ? st.failedStart : null;
+  const retry = previous && previous.text === text && JSON.stringify(previous.files || []) === JSON.stringify(files);
+  const m = retry ? previous : {role:"user", text, at:Date.now()};
+  st.failedStart = null;
+  if (!retry){
+    if (files.length) m.files = files;
+    st.msgs.push(m); novaKeep(c.id, m);
+  }
   if (say === undefined){ st.draft = ""; if (ta) ta.value = ""; nova.att[c.id] = []; }
   st.run = {text:"", task:null, streamed:false, used:[], tidy:!!opts.tidy, limStart:novaLimNow(), agent:direct, skey, parents:{}, tk:{}, hooks:opts.hooks || null};
   if (state.view !== "inbox" || !opts.tidy) novaRefresh(c.id); else render();
-  const quick = opts.tidy || direct || files.length ? {text:""} : await novaQuick(c, st.msgs, text);
+  const quick = retry || opts.tidy || direct || files.length ? {text:""} : await novaQuick(c, st.msgs, text);
   // The Haiku check is counted with the reply it led to.
   if (quick.use) st.run.use = Object.assign(quick.use, {check:!quick.text});
   if (quick.lim){ if (!st.run.limStart) st.run.limStart = quick.lim; st.run.limEnd = quick.lim; }
@@ -625,7 +632,7 @@ async function novaSend(say, opts){
   // A request the user handed over with the "Continue in …" button is done here, whoever it would normally belong to: no second redirect (no loop between chats).
   const handed = nova.handed === c.id; if (handed) nova.handed = "";
   const rules = handed ? c.rules.split(NOVA_MOVE).join("") + "This request was handed over to you from another chat: do it yourself in this chat and do not hand it on. " : c.rules;
-  const context = (direct ? NOVA_DIRECT(NOVA_WHO[direct] || direct, c.group) : rules) + " " + novaReplyRule(c, direct, nova.ui.detail, !!opts.tidy) + (opts.tidy ? "\n\n" + NOVA_TIDY + listing : "") + (fresh ? "\n\n" + novaRecap(st.msgs) : "");
+  const context = (direct ? NOVA_DIRECT(NOVA_WHO[direct] || direct, c.group) : rules) + " " + novaReplyRule(c, direct, nova.ui.detail, !!opts.tidy) + (opts.tidy ? "\n\n" + NOVA_TIDY + listing : "") + (fresh ? "\n\n" + novaRecap(st.msgs, m) : "");
   const said = files.length ? novaAttNote(text, files) : text;
   const sendText = !fresh && s.id && ver && (s.ver || "") !== ver ? `(Vantage was updated to ${ver} since your last message. Your instructions and tools now are the current ones; where earlier replies in this conversation contradict them, follow the current ones. Carry on with the conversation.)\n\n${said}` : said;
   try { await invoke("nova_send", {root:folder, thread:c.id, session:fresh ? "" : s.id, context, text:sendText, agent, model:"sonnet", preload:fresh,
@@ -634,6 +641,7 @@ async function novaSend(say, opts){
     // The previous reply of this chat is still running (the page lost track of it): keep the chat busy, do not show an error.
     if (/Still answering/i.test(String(e))){ st.run.stub = true; st.run.task = {who:"", task:"Still working on your last request…"}; novaRefresh(c.id); return novaWaitIdle(c.id); }
     if (say === undefined){
+      st.failedStart = m;
       if (!st.draft) st.draft = input;
       if (att.length) nova.att[c.id] = [...new Map([...att, ...novaAtt(c.id)].map(file => [file.name, file])).values()];
     }

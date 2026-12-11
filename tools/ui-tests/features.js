@@ -7,7 +7,7 @@ const T = (file, re) => [file, re];
 exports.TABS = {
   inbox: {title:'Inbox', features:{
     sweep:     {what:'Every button on the tab does something (nothing is a fake button)', checks:[T('deadbtn.js',/inbox\.sweep/)], controls:[]},
-    tidy:      {what:'Tidy up: Raka sorts the Inbox; says what moved, what went to the Trash, what was skipped', checks:[T('inbox.js',/tidy|Raka|with Nova|Claude|import step|lists what moved|duplicates|Trash|skipped|brief/i)], controls:['#btnTidy','[data-novatidy]']},
+    tidy:      {what:'Tidy up: Raka sorts the Inbox; says what moved, what went to the Trash, what was skipped', checks:[T('inbox.js',/tidy|Raka|with Nova|Claude|import step|lists what moved|duplicates|Trash|skipped|brief/i),T('report_run.js',/summary shows|card does not spill/i)], controls:['#btnTidy','[data-novatidy]']},
     undo:      {what:'Undo the last tidy-up', checks:[T('inbox.js',/Undo|damaged/i)], controls:['[data-act]']},
     remove:    {what:'Remove files from the Inbox (to the Trash)', checks:[T('inbox.js',/accent button on the Inbox|sideways/i)], controls:['#btnIbTrash','[data-ibtrash]']},
   }},
@@ -20,19 +20,20 @@ exports.TABS = {
     attention: {what:'Needs attention: interview date missing, mark as followed up', checks:[T('data.js',/interview date|draft to Arga/i),T('buttons.js',/followed up|due list|Needs attention/i)], controls:['[data-dismiss]']},
     cards:     {what:'Cards the features add (Needs a look, since last visit) in one area; no Customize bar, Today card or backup card', checks:[T('integration.js',/no page errors|layout|health card|Customize|undefined text|Needs attention/i)], controls:['#btnWReset']},
     steps:     {what:'Getting-started card points at the first step not done (a thin profile = Raka), never "applying with Nova"', checks:[T('realdata.js',/card points|card does not say/)], controls:[]},
-    nodata:    {what:'First screen of a new user: one accent button that opens a chat', checks:[T('firstrun.js',/first screen|first draw/i)], controls:['#spGo']},
+    nodata:    {what:'First screen of a new user: one accent button that opens a chat', checks:[T('firstrun.js',/first screen|first draw/i),T('first_journey.js',/first step|greeting/i),T('report_run.js',/Say hi to Nova|first-journey buttons/i)], controls:['#spGo']},
   }},
   laporan: {title:'Morning report', features:{
     sweep:     {what:'Every button on the tab does something (nothing is a fake button)', checks:[T('deadbtn.js',/laporan\.sweep/)], controls:[]},
     page:      {what:'Report tabs (today / considered / search), no junk text, old reports labelled', checks:[T('morning.js',/undefined|Invalid|NaN|null|Fit\/Gap|tabs|first tab|Search tab|Considered|older report|sideways|morning\.cards/i),T('badreport.js',/.*/)], controls:['[data-rtab]','[data-reprange]','[data-rep]']},
     answer:    {what:'Go and "score feels wrong" go straight to the agent; Skip is written by a script and the card stays away (also near misses)', checks:[T('morning.js',/accent button|top recommendation|quiet while/i),T('buttons.js',/Go|Skip|Score feels wrong|👍|Message ready|reference in an English/i),T('fixes.js',/laporan\.answer/)], controls:[]},
-    schedule:  {what:'Real OS schedule: switch, next/last run, failures, refusals', checks:[T('morning.js',/timer|schedule|switch|OS task|runs while|failed run|sched_set|registered|refused|status|Find jobs now/i)], controls:['#btnLpRun','#btnLpCancel','#btnLpEdit']},
-    search:    {what:'Search settings drawer (keywords, places, match threshold)', checks:[T('morning.js',/search and schedule share/i)], controls:['#btnSsSave','#btnSsRun','#btnSsFill','#ssMaxDn','#ssMaxUp','[data-v]']},
+    schedule:  {what:'Real OS schedule: switch, next/last run, failures, refusals', checks:[T('morning.js',/timer|schedule|switch|OS task|runs while|failed run|sched_set|registered|refused|status|Find jobs now/i),T('report_run.js',/refused task|the switch|saved as on|turns it on|refusal|sched_status/i)], controls:['#btnLpEdit']},
+    run:       {what:'Run a manual search, wait for sign-in, and stop or retry after a failure', checks:[T('report_run.js',/Sinta|Find jobs now|a run that answered|failed run|old failure|Stop waiting|sign.in|waiting report|Try again sends/i)], controls:['#btnLpRun','#btnLpCancel','#btnLpSignIn','#btnLpRetry']},
+    search:    {what:'Search settings drawer (keywords, places, match threshold)', checks:[T('morning.js',/search and schedule share/i),T('report_run.js',/Change search/i)], controls:['#btnSsSave','#btnSsRun','#btnSsFill','#ssMaxDn','#ssMaxUp','#btnRsChange','[data-v]']},
   }},
   apps: {title:'Applications', features:{
     sweep:     {what:'Every button on the tab does something (nothing is a fake button)', checks:[T('deadbtn.js',/apps\.sweep/)], controls:[]},
     board:     {what:'Board and List of one tracker; an overdue strip; search, status filter, sort; move to another stage', checks:[T('fixes.js',/apps\.board/),T('priority.js',/no match|overdue|strip|list|search|status|sort|drawer|Applications|late|warning colour/i),T('integration.js',/apps controls|two actions|duplicate|add_application|count shown|select bar|picked|bar hidden/i)], controls:['[data-amode]','[data-range]','[data-open]','#sortDir','#drMove','#btSel','#btMove','#btClear','[data-mvid]','[data-rmapp]','#drClose']},
-    honest:    {what:'A damaged applications.json is said out loud; empty tracker text is true', checks:[T('data.js',/board:|list:|empty tracker/i)], controls:['[data-fixtext]','#btnTrackerRestore']},
+    honest:    {what:'A damaged applications.json is said out loud; the empty tracker is usable without Claude', checks:[T('data.js',/board:|list:|empty tracker/i),T('first_journey.js',/cover Applications|Add application/i)], controls:['[data-fixtext]','#btnTrackerRestore']},
     contacts:  {what:'Contacts, follow-up, notes, export', checks:[T('integration.js',/export|contacts|contact|follow|notes|draft uses/i)], controls:[]},
   }},
   offers: {title:'Offers', features:{
@@ -71,7 +72,7 @@ exports.TABS = {
   }},
   app: {title:'App frame (header, updates, first run)', features:{
     update:    {what:'One update path (top-right button): app and files; honest offline/failed messages', checks:[T('fixes.js',/app\.update/),T('updates.js',/.*/),T('inbox.js',/version/)], controls:['#btnUpdate','#toastAct']},
-    firstrun:  {what:'First screen asks "used Vantage before?" (new / folder / backup zip), picks the right folder when one too high or several users, asks again for an empty name; plain-words errors, missing/iCloud folder, login that never finishes', checks:[T('firstrun.js',/.*/)], controls:['#btnRepair','#slOk','[data-openvantage]']},
+    firstrun:  {what:'First screen asks "used Vantage before?" (new / folder / backup zip), picks the right folder when one too high or several users, asks again for an empty name; plain-words errors, missing/iCloud folder, login that never finishes', checks:[T('firstrun.js',/.*/),T('first_journey.js',/after the tutorial/i),T('report_run.js',/macOS denial/i)], controls:['#btnRepair','#slOk','[data-openvantage]']},
     tour:      {what:'Tutorial: opens from "?", topics, sections, close', checks:[], controls:['#btnTour','[data-tact]','[data-sec]','[data-lang]']},
     language:  {what:'Every tab with a realistic user in German and Indonesian: no English left, next steps the app wrote are translated', checks:[T('realdata.js',/English left|next steps written|no page errors/)], controls:[]},
     frame:     {what:'Dialogs, user menu, side bar, context menu', checks:[T('fixes.js',/app\.frame/)], controls:['#dlgOk','#dlgNo','#dlgX','#userBtn','#userMenuBtn','#btnGear','#sbToggle','#ctxOpen','#fuCopy','#fuPolish','#fuDone']},
