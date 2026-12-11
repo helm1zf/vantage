@@ -1163,13 +1163,13 @@ function drawSched(){
   else {
     st = ft("Next: ", "Nächster Lauf: ", "Berikutnya: ") + `<b>${esc(s.next ? schedWhen(s.next) : time)}</b>`;
     if (s.last_end && s.last_ok) st += " · " + ft("Last: ", "Zuletzt: ", "Terakhir: ") + esc(schedWhen(s.last_end));
-    if (s.last_end && !s.last_ok) st += ` · <b class="warn-t">${ft("Last run failed: ", "Letzter Lauf fehlgeschlagen: ", "Terakhir gagal: ")}${esc(typeof novaBackendMsg === "function" ? novaBackendMsg(s.last_error || "") : (s.last_error || ""))}</b> <button class="btn" data-act="retry">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>`;
+    if (s.last_end && !s.last_ok) st += ` · <b class="warn-t">${ft("Last run failed: ", "Letzter Lauf fehlgeschlagen: ", "Terakhir gagal: ")}${esc(typeof novaBackendMsg === "function" ? novaBackendMsg(s.last_error || "") : (s.last_error || ""))}</b> ${SCHED_RUN.reason && !SCHED_RUN.retry || s.running ? "" : `<button class="btn" data-act="retry">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>`}`;
   }
   const reason = SCHED_REASON || s.reason || (!s.last_end && s.last_error) || "";
   const canRetry = SCHED_REFUSED ? SCHED_CAN_RETRY : s.can_retry !== false;
   const refusalLabel = s.registered ? "" : ft("Could not turn the daily search on.", "Die tägliche Suche konnte nicht eingeschaltet werden.", "Pencarian harian tidak bisa dinyalakan.");
   const why = SCHED_REFUSED || reason ? `<div class="warn-t">${esc([refusalLabel, reason].filter(Boolean).join(" "))}${canRetry ? ` <button class="btn" data-act="sched-on">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>` : ""}</div>` : "";
-  el.innerHTML = why + `<button class="sw${s.registered ? " on" : ""}" role="switch" aria-checked="${!!s.registered}" aria-label="${ft("Daily search", "Tägliche Suche", "Pencarian harian")}"></button>
+  el.innerHTML = why + schedRunNote() + `<button class="sw${s.registered ? " on" : ""}" role="switch" aria-checked="${!!s.registered}" aria-label="${ft("Daily search", "Tägliche Suche", "Pencarian harian")}"></button>
     <b>${ft("Search every day at", "Täglich suchen um", "Cari tiap hari pukul")}</b><input type="time" id="schT" value="${esc(time)}"><span class="muted">${st}</span>`;
 }
 // The switch is on only when the OS confirmed the task (registered). The OS may refuse: then the reason and Try again show, nothing is saved as on.
@@ -1186,6 +1186,24 @@ async function schedSet(on, time){
     savePref("sched", {on: !!(SCHED && SCHED.registered), time: SCHED && SCHED.registered && SCHED.time ? SCHED.time : time});
   } catch (e){ SCHED_REFUSED = true; SCHED_REASON = String(e || ""); SCHED_CAN_RETRY = !!on; SCHED_TIME = on ? time : ""; }
   await loadSched();
+}
+// A failed run: "Try again" starts the scheduler's run again in the background (sched_run_now). The run writes its result to the state file,
+// which the page reads with sched_status. If the retry cannot start, the old failure stays on the card with the new reason. Nothing here opens the chat.
+let SCHED_RUN = {started: false, from: 0, reason: "", retry: false};
+const SCHED_RUN_NONE = () => ({started: false, from: 0, reason: "", retry: false});
+async function schedRunNow(){
+  let r = null;
+  try { r = await invoke("sched_run_now", {root: folder}); } catch (e) { r = null; }   // an older app has no such command: the retry reports that it could not start
+  if (r && r.started){ SCHED_RUN = {started: true, from: SCHED ? SCHED.last_end || 0 : 0, reason: "", retry: false}; return loadSched(); }
+  SCHED_RUN = {started: false, from: 0, reason: [ft("The retry could not start.", "Der erneute Versuch konnte nicht starten.", "Percobaan ulang tidak bisa dimulai."), r && r.reason ? String(r.reason) : ""].filter(Boolean).join(" "), retry: !r || r.can_retry !== false};
+  drawSched();
+}
+// The note under the card: a started retry says where to look; a retry that could not start shows its reason. A finished run (new last_end) clears the note.
+function schedRunNote(){
+  if (SCHED && SCHED.running) return `<div class="muted">${ft("A run is going on now. Try again when it has finished.", "Ein Lauf läuft gerade. Versuch es erneut, wenn er fertig ist.", "Ada laporan yang sedang berjalan. Coba lagi setelah selesai.")}</div>`;
+  if (SCHED_RUN.started && SCHED && (SCHED.last_end || 0) !== SCHED_RUN.from) SCHED_RUN = SCHED_RUN_NONE();
+  if (SCHED_RUN.started) return `<div class="muted">${ft("The retry started in the background. Reopen this page in a few minutes to see the result.", "Der erneute Versuch läuft im Hintergrund. Öffne diese Seite in ein paar Minuten erneut, um das Ergebnis zu sehen.", "Percobaan ulang berjalan di latar belakang. Buka halaman ini lagi beberapa menit lagi untuk melihat hasilnya.")}</div>`;
+  return SCHED_RUN.reason ? `<div class="warn-t">${esc(SCHED_RUN.reason)}</div>` : "";
 }
 function laporanPage(d){
   const reps = repsOf(d);
@@ -1965,8 +1983,9 @@ $("view").onclick = (e) => {
   const rtab = e.target.closest("[data-rtab]");
   if (rtab){ state.rtab = rtab.dataset.rtab; render(); return; }
   if (e.target.closest("#lpSched .sw")){ const t = ($("schT") || {}).value || "07:00"; return schedSet(!(SCHED && SCHED.registered), t); }
-  // Both Try again buttons of the schedule card call the real scheduler action (sched_set) and refresh its status. They never open a chat.
-  if (e.target.closest('#lpSched [data-act="retry"]') || e.target.closest('#lpSched [data-act="sched-on"]')) return schedSet(true, SCHED_TIME || ($("schT") || {}).value || "07:00");
+  // Try again for a failed run starts the scheduler's run again (sched_run_now). Try again for a refused registration sets the task again (sched_set). Neither opens a chat.
+  if (e.target.closest('#lpSched [data-act="retry"]')) return schedRunNow();
+  if (e.target.closest('#lpSched [data-act="sched-on"]')) return schedSet(true, SCHED_TIME || ($("schT") || {}).value || "07:00");
   if (e.target.closest('#lpSched [data-act="sched-retry"]')) return loadSched();
   if (e.target.closest("#btnLpRun")) return runReport();
   if (e.target.closest("#btnLpCancel")) return lpStop();
