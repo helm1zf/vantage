@@ -104,7 +104,7 @@ fn read_tracker(path: &Path) -> Vec<AppItem> {
 // applications.json is the tracker's source of truth (sop/lamaran.md); the xlsx is generated from it.
 // What the tracker file looked like: fine, missing, or damaged (and then whether the last good copy could stand in).
 #[derive(Debug, PartialEq, Clone, Copy)]
-enum AppsFile { Fine, Missing, MissingCopyKept, Unreadable, DamagedRestored, DamagedNoCopy }
+enum AppsFile { Fine, Missing, MissingCopyKept, TemplateOverCopy, Unreadable, DamagedRestored, DamagedNoCopy }
 
 fn last_good_path(path: &Path) -> PathBuf { path.with_file_name("applications.last_good.json") }
 
@@ -129,7 +129,8 @@ fn read_apps_checked(path: &Path) -> (Vec<AppItem>, AppsFile) {
     match fs::read_to_string(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // A good copy beside it is offered for an explicit restore; it is never swapped in silently.
-            return (vec![], if parse(&last_good_path(path)).is_some() { AppsFile::MissingCopyKept } else { AppsFile::Missing });
+            // Its cards are shown (read-only; the board says so) so the user sees what the restore brings back.
+            return match parse(&last_good_path(path)) { Some(c) => (apps_from_text(&c), AppsFile::MissingCopyKept), None => (vec![], AppsFile::Missing) };
         }
         Err(_) => return (vec![], AppsFile::Unreadable),
         Ok(_) => {}
@@ -138,6 +139,8 @@ fn read_apps_checked(path: &Path) -> (Vec<AppItem>, AppsFile) {
         let good = last_good_path(path);
         // The kit's empty template (no applications, never saved by the app or an agent) is not a "good copy" of anything: it never replaces one that holds cards.
         let keep_good = is_untouched_template(&t) && parse(&good).is_some_and(|g| !is_untouched_template(&g) && apps_in(&g) > 0);
+        // The template is already in place over a good copy with cards (an older version did that): not healthy, restorable on request.
+        if keep_good { if let Some(c) = parse(&good) { return (apps_from_text(&c), AppsFile::TemplateOverCopy); } }
         if !keep_good && fs::read_to_string(&good).ok().as_deref() != Some(t.as_str()) { let _ = fs::write(&good, &t); }
         return (apps_from_text(&t), AppsFile::Fine);
     }
@@ -492,7 +495,7 @@ fn scan_sync(path: String) -> Status {
     let board_has_other_cards = !tracked.is_empty() || !all.is_empty() || wf.join("03_Tracker").join("Application_Tracker.xlsx").is_file();
     st.apps_problem = match apps_file {
         AppsFile::DamagedRestored => "restored", AppsFile::DamagedNoCopy => "damaged",
-        AppsFile::MissingCopyKept => "missing_copy", AppsFile::Unreadable => "unreadable",
+        AppsFile::MissingCopyKept | AppsFile::TemplateOverCopy => "missing_copy", AppsFile::Unreadable => "unreadable",
         AppsFile::Missing if board_has_other_cards => "missing",
         _ => "",
     }.into();
@@ -1346,7 +1349,11 @@ fn tracker_was_here_before(dst: &Path) -> bool {
     let st = dst.join("01_user_documents").join("--usersettings");
     if st.join("applications.last_good.json").exists() { return true; }
     if fs::read_dir(&st).map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with("applications.damaged_"))).unwrap_or(false) { return true; }
-    dst.join("02_workflow").join("03_Tracker").join("Application_Tracker.xlsx").exists()
+    let wf = dst.join("02_workflow");
+    if wf.join("03_Tracker").join("Application_Tracker.xlsx").exists() { return true; }
+    // Application folders alone are a trace too: the cards of a profile whose tracker file got lost.
+    // Judged like the scanner does (a real application folder), so the kit's own empty skeleton (.keep files) does not count.
+    ["01_Pipeline", "02_Sent"].iter().any(|d| { let mut found = Vec::new(); collect_apps(&wf.join(d), 0, &mut found); !found.is_empty() })
 }
 
 fn extract_kit(dst: &Path, prefix: &str, skip: &[&str]) -> std::io::Result<usize> {
@@ -1831,7 +1838,12 @@ fn read_apps_for_edit(root: &Path) -> Result<(String, serde_json::Value), String
         Err(e) => return Err(format!("Could not read applications.json: {e}. Another program may have it open, or antivirus or cloud sync (OneDrive) may be holding it. Close it, wait a moment and try again. Nothing was changed.")),
     };
     match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(v) if v["applications"].is_array() => Ok((text, v)),
+        Ok(v) if v["applications"].is_array() => {
+            if read_apps_checked(&jp).1 == AppsFile::TemplateOverCopy {
+                return Err("The tracker file (applications.json) is only the empty starting template, but a good copy with your applications exists: press \"Restore the last good copy\" on the Applications board, then try again. Nothing was changed.".into());
+            }
+            Ok((text, v))
+        }
         _ => {
             let good = fs::read_to_string(last_good_path(&jp)).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).is_some_and(|v| v["applications"].is_array());
             Err(if good {
@@ -2493,7 +2505,7 @@ mod tests {
         let st = root.join("01_user_documents").join("--usersettings");
         fs::create_dir_all(&st).unwrap();
         let folder = root.join("02_workflow").join("02_Sent").join("2026-11").join("Acme_Dev");
-        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(folder.join("01_Analisis")).unwrap();
         fs::write(folder.join("cv.txt"), "x").unwrap();
         (root, st, folder)
     }
@@ -2587,8 +2599,10 @@ mod tests {
     fn the_scan_names_what_is_wrong_with_the_tracker_file_instead_of_showing_cards_as_if_all_were_well() {
         let (root, _st, _f) = board_fixture("scan_problem");
         let path = root.to_string_lossy().to_string();
-        // Nothing to show and no file: a new user, no banner.
-        assert_eq!(scan_sync(path.clone()).apps_problem, "");
+        // A brand-new profile (no application folders, no file): no banner. Folders with applications but no file: said so.
+        let fresh = scratch("scan_fresh"); fs::create_dir_all(fresh.join("02_workflow")).unwrap();
+        assert_eq!(scan_sync(fresh.to_string_lossy().to_string()).apps_problem, "");
+        assert_eq!(scan_sync(path.clone()).apps_problem, "missing");
         // The Excel copy is there, the file is missing: said so.
         let xl = root.join("02_workflow").join("03_Tracker"); fs::create_dir_all(&xl).unwrap(); fs::write(xl.join("Application_Tracker.xlsx"), "not a real workbook").unwrap();
         assert_eq!(scan_sync(path.clone()).apps_problem, "missing");
@@ -2635,6 +2649,7 @@ mod tests {
     #[test]
     fn a_new_profile_still_gets_its_starting_tracker_and_old_traces_block_it() {
         let d = scratch("seed_new");
+        fs::create_dir_all(d.join("02_workflow/01_Pipeline")).unwrap(); fs::write(d.join("02_workflow/01_Pipeline/.keep"), "").unwrap();   // the skeleton arrived first
         extract_kit(&d, "_TEMPLATE/", KIT_SKIP).unwrap();
         assert!(apps_json(&d).is_file(), "a new profile gets the starting tracker");
         for (name, make) in [("seed_damaged", 0), ("seed_xlsx", 1)] {
@@ -2644,6 +2659,34 @@ mod tests {
             extract_kit(&root, "_TEMPLATE/", KIT_SKIP).unwrap();
             assert!(!apps_json(&root).exists(), "{name}: an old trace means this is not a new profile");
         }
+    }
+
+    #[test]
+    fn a_template_already_laid_over_a_good_copy_is_not_healthy_and_can_be_restored() {
+        let (root, _st, folder) = board_fixture("tmpl_in_place");
+        let (jp, good) = (apps_json(&root), last_good_path(&apps_json(&root)));
+        let template = kit_files().into_iter().find(|(p, _)| *p == format!("_TEMPLATE/{TRACKER_REL}")).map(|(_, d)| String::from_utf8_lossy(d).to_string()).unwrap();
+        fs::write(&good, ONE_APP).unwrap(); fs::write(&jp, &template).unwrap();
+        let (cards, state) = read_apps_checked(&jp);
+        assert_eq!((cards.len(), state), (1, AppsFile::TemplateOverCopy));
+        assert_eq!(scan_sync(root.to_string_lossy().to_string()).apps_problem, "missing_copy");
+        let e = move_app_sync(&root, "7", "Interview R1", None, None, None).unwrap_err();
+        assert!(e.contains("Restore the last good copy") && e.contains("Nothing was changed"), "{e}");
+        nothing_moved(&root, &folder);
+        let kept = restore_tracker_sync(&root).expect("restore is allowed");
+        assert_eq!(read_apps_checked(&jp).1, AppsFile::Fine);
+        assert!(jp.with_file_name(kept).is_file(), "the template is set aside, not thrown away");
+        move_app_sync(&root, "7", "Interview R1", None, None, None).expect("then the move works");
+    }
+    #[test]
+    fn folder_only_cards_and_a_backup_only_profile_are_not_seeded_and_the_backup_cards_are_shown() {
+        let (root, _st, _f) = board_fixture("folder_only");
+        extract_kit(&root, "_TEMPLATE/", KIT_SKIP).unwrap();
+        assert!(!apps_json(&root).exists(), "folders with applications mean an existing profile");
+        fs::write(last_good_path(&apps_json(&root)), ONE_APP).unwrap();
+        let s = scan_sync(root.to_string_lossy().to_string());
+        assert_eq!(s.apps_problem, "missing_copy");
+        assert!(s.apps.iter().any(|a| a.company == "Acme"), "the backup's cards are visible");
     }
 
     #[test]
