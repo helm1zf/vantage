@@ -74,19 +74,9 @@ belum tercatat) TIDAK ditulis ke raw_facts oleh agent itu. Tulis di jawaban seba
 ## 3. Aturan serah-terima otomatis antar agent
 
 Begitu agent produsen selesai, agent penerimanya **langsung dipanggil tanpa menunggu
-disuruh** user, asalkan pemanggilnya masih bisa memanggil. Subagent (yang dipanggil lewat
-Task) **tidak bisa memanggil subagent lain**, jadi yang memanggil langsung adalah sesi
-tingkat atas yang memulai rantai. Ada dua jalur:
-
-- **Obrolan:** Nova memanggil Sinta, lalu Arga, Bayu, Tari, sesuai tabel di bawah. Nova
-  yang mengatur seluruh rantai.
-- **Find jobs now atau Morning Report terjadwal:** aplikasi menjalankan Sinta sebagai sesi
-  tingkat atas. Sinta memanggil Arga lewat Task untuk kandidat yang lolos saring cepat,
-  lalu menulis laporan. Sinta **tidak** memanggil Bayu atau Tari. Kandidat ≥ ambang
-  ditandai "siap dilamar" di laporan; CV, surat, dan QC dimulai user lewat chat Nova.
-
-Buat user tetap satu alur: dia cuma melihat hasil akhir, atau laporan eskalasi kalau batas
-putaran habis.
+disuruh** user. Yang menjalankan rantai ini Nova (pengatur), karena subagent tidak bisa
+memanggil subagent lain. Buat user tetap satu alur: dia cuma melihat hasil akhir, atau
+laporan eskalasi kalau batas putaran habis.
 
 ```
 Sinta ──kandidat ≥ambang─▶ Arga ──skor ≥ambang─▶ Bayu ──PDF──▶ Tari ──LULUS──▶ user
@@ -97,9 +87,9 @@ Sinta ──kandidat ≥ambang─▶ Arga ──skor ≥ambang─▶ Bayu ──
 | Produsen → Penerima | Dipanggil otomatis kalau | Batas putaran | Eskalasi ke user kalau |
 |---|---|---|---|
 | Sinta → Arga | ada kandidat dengan saring cepat ≥ ambang dan link resmi berstatus `OK` | 1 (sekali jalan) | tidak ada kandidat lolos → laporan pagi tetap dikirim, bagian rekomendasi kosong |
-| Arga → Bayu | skor final ≥ ambang, atau user bilang "gas"/"tetap eksekusi" pada skor < ambang. Hanya di jalur obrolan (Nova yang memanggil); di jalur Find jobs now/terjadwal, Bayu dimulai user lewat Nova | 1 | skor < ambang → Nova tanya "skip atau tetap eksekusi?" |
-| Bayu → Tari | Bayu selesai `export_pdf.py` (atau Master CV). Bayu mengembalikan daftar file ke pemanggil; pemanggil (Nova) yang memanggil Tari | — | — |
-| Arga → Tari | PDF rencana belajar jadi (`sop/rencana_belajar.md`). Arga mengembalikan file ke pemanggil; pemanggil (Nova) yang memanggil Tari | 3 putaran Arga↔Tari | sama seperti Bayu↔Tari |
+| Arga → Bayu | skor final ≥ ambang, atau user bilang "gas"/"tetap eksekusi" pada skor < ambang | 1 | skor < ambang → Nova tanya "skip atau tetap eksekusi?" |
+| Bayu → Tari | Bayu selesai `export_pdf.py` (atau Master CV) | — | — |
+| Arga → Tari | PDF rencana belajar jadi (`sop/rencana_belajar.md`) | 3 putaran Arga↔Tari | sama seperti Bayu↔Tari |
 | Tari → Bayu | Tari menulis `PERBAIKAN` (bukan `LULUS`) | **3 putaran** Bayu↔Tari | putaran ke-3 masih `PERBAIKAN` → Nova lapor ke user: butir yang belum lolos + kutipannya, PDF terakhir, minta keputusan |
 | Tari → user | Tari menulis `LULUS` | — | — |
 | Laras / Bayu / Arga → Raka | ada `FAKTA BARU` di jawaban | 1 | Raka butuh konfirmasi angka/tanggal → Nova tanya user |

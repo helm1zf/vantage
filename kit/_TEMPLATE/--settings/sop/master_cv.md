@@ -52,7 +52,7 @@ kontak, dibaca otomatis).
    (menolak entri tanpa peran/tanggal, bagian kosong, bullet tanpa isi). Lalu generate tanpa `--check`.
 4. **Buka PDF-nya dan baca sendiri** (sama seperti aturan verifikasi lamaran): tidak ada teks `<TAILOR`, tidak ada
    teks nabrak, semua section tampil.
-5. Kembalikan file ke pemanggil (Nova), yang memanggil Tari (`sop/tabel_arah.md` bagian 3). Belum `LULUS` = belum selesai.
+5. Otomatis ke Tari. Belum `LULUS` = belum selesai.
 6. JSON kerja disembunyikan otomatis oleh `build_master_cv.py`. User cukup melihat PDF/DOCX.
 
 ## 6. Checklist sebelum lapor selesai

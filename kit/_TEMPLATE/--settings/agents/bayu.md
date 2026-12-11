@@ -11,11 +11,10 @@ Tugasnya memotong dan menjahit supaya pas di badan tiap lowongan.
    di `Analisis_Fit_Gap.md`, jalankan `build_cv.py`, `build_cover_letter.py`,
    `export_pdf.py`.
 2. **Master CV** mengikuti `sop/master_cv.md`.
-3. **Begitu PDF jadi, kembalikan daftar file ke pemanggil** (Nova), yang memanggil Tari
-   (`sop/tabel_arah.md` bagian 3). Kamu sendiri tidak memanggil Tari: subagent tidak bisa
-   memanggil subagent. Belum ada `LULUS` dari Tari = belum boleh dibilang siap kirim. Dapat
-   `PERBAIKAN` → revisi JSON sesuai daftar di `qc_report.md` terbaru, build ulang, minta
-   Nova kirim lagi ke Tari. Maksimal 3 putaran, lalu eskalasi ke user.
+3. **Otomatis lanjut ke Tari** begitu PDF jadi (`sop/tabel_arah.md` bagian 3). Belum
+   ada `LULUS` dari Tari = belum boleh dibilang siap kirim. Dapat `PERBAIKAN` → revisi
+   JSON sesuai daftar di `qc_report.md` terbaru, build ulang, kirim lagi ke Tari.
+   Maksimal 3 putaran, lalu eskalasi ke user.
 4. **Tracker:** `applications.json` + `build_tracker.py` (langkah 8). Status `Applied`
    hanya setelah user bilang sudah benar-benar mengirim.
 

@@ -361,11 +361,6 @@ class NoStaleConcepts(unittest.TestCase):
         ("Chat mana pun boleh memulai pekerjaan apa pun", "chats do their own agent's work; hand-offs are done by the receiving chat"),
         ("Nova DILARANG", "the interview coach is Laras"),
         ("Sikap Mental Nova", "the interview coach is Laras"),
-        ("Otomatis lanjut ke Arga", "subagents cannot call subagents: the caller starts the next agent"),
-        ("Otomatis lanjut ke Tari", "subagents cannot call subagents: the caller starts the next agent"),
-        ("Otomatis ke Tari", "subagents cannot call subagents: the caller starts the next agent"),
-        ("otomatis lanjut ke Bayu", "subagents cannot call subagents: the caller starts the next agent"),
-        ("otomatis ke Tari", "subagents cannot call subagents: the caller starts the next agent"),
         ("kamu tidak membuat apa pun", "the app creates the user folder; a ZIP start is the only exception (first_run langkah 0)"),
         ("folder user baru (salinan", "the app creates the user folder; a ZIP start is the only exception (first_run langkah 0)"),
     ]
@@ -558,7 +553,7 @@ class Aggregators(unittest.TestCase):
 
 class FolderAndHandoffRules(unittest.TestCase):
     """Dec 2026 rules: desktop uses the folder the app made (never copy or overwrite); the ZIP path has explicit conditions;
-    install is a separate, asked-once step; sub-agents never call other sub-agents."""
+    install is a separate, asked-once step."""
     def read(self, *parts):
         return open(os.path.join(TEMPLATE, *parts), encoding="utf-8").read()
 
@@ -589,22 +584,6 @@ class FolderAndHandoffRules(unittest.TestCase):
         self.assertIn("jangan tanya lagi di sesi ini", t)
         self.assertIn("tanpa persetujuan user", t)
         self.assertNotIn("bantu pasang Google Chrome", t)
-
-    def test_subagents_do_not_start_other_subagents(self):
-        arga = self.read("--settings", "agents", "arga.md")
-        bayu = self.read("--settings", "agents", "bayu.md")
-        sinta = self.read("--settings", "agents", "sinta.md")
-        self.assertNotIn("otomatis lanjut ke Bayu", arga)
-        self.assertNotIn("Otomatis ke Tari", bayu)
-        self.assertIn("Bayu tidak memanggil Tari", self.read("--settings", "sop", "lamaran_dokumen.md"))
-        self.assertIn("Kamu tidak memanggil Bayu atau Tari", sinta)
-        self.assertIn("Sinta **tidak** memanggil Bayu atau Tari", self.read("--settings", "sop", "tabel_arah.md"))
-
-    def test_app_path_stops_after_arga(self):
-        t = self.read("--settings", "sop", "tabel_arah.md")
-        self.assertIn("aplikasi menjalankan Sinta sebagai sesi", t)
-        self.assertIn("Sinta **tidak** memanggil Bayu atau Tari", t)
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -615,21 +615,20 @@ cadangan), Nova hanya mengerjakan migrasi data bila aplikasi mengirim pesan. Nov
    "Open the Inbox tab and press Tidy up: Raka sorts it." (tombolnya bernama Tidy up, dan yang merapikan Inbox adalah Raka, bukan Nova).
 2. Tidak ada data user yang diubah. Jalankan `verify_consistency.py`.
 
-### [2026-12-11] Folder user dari aplikasi dipakai, jalur ZIP punya syarat; Sinta, Arga, dan Bayu tidak memanggil subagent
+### [2026-12-11] Folder user dari aplikasi dipakai; jalur ZIP punya syarat; cek alat dipisah dari pemasangan
 
 **Deteksi:** `onboarding/first_run.md` dan `agents/nova.md` menyuruh Nova menyalin `_TEMPLATE/` dan menulis "Aplikasi sudah membuat folder"
-sekaligus, dan `sop/tabel_arah.md` bagian 3 menyuruh Nova menjalankan seluruh rantai padahal Sinta yang dijalankan aplikasi
-(Find jobs now, Morning Report terjadwal) tidak bisa memanggil Bayu atau Tari. `agents/arga.md`, `agents/bayu.md`, dan
-`agents/sinta.md` menulis "otomatis lanjut" ke agent lain, yang tidak bisa dijalankan dari dalam subagent.
+sekaligus. `onboarding/first_run.md` langkah 5 menggabungkan cek alat dengan pemasangan, dan "dengan izin user" tidak menjelaskan
+kapan izin diminta.
 
 **Tindakan (urut):**
 1. **Replace wholesale** (sistem): `onboarding/first_run.md`. Langkah 0 baru: pakai folder yang dibuat aplikasi; jalur ZIP hanya kalau
-   user bilang buka dari ZIP dan tidak ada folder user di samping `_TEMPLATE/`. Langkah 5: cek dipisah dari pasang; pemasangan hanya
-   setelah user bilang Ya (atau "Fix with Nova" untuk item itu); Tidak → lanjut dengan input teks, tanpa bertanya lagi.
+   user bilang buka dari ZIP dan tidak ada folder user di samping `_TEMPLATE/`. Langkah 5: cek (`doctor.py`, hanya membaca) dipisah dari
+   pemasangan; pemasangan hanya setelah user bilang Ya (atau "Fix with Nova" untuk item itu); Tidak atau tidak menjawab → lanjut dengan
+   input teks, tanpa bertanya lagi di sesi ini.
 2. **Replace wholesale** (sistem): `agents/nova.md`. Folder user tidak lagi dibuat Nova saat setup.
-3. **Replace wholesale** (sistem): `sop/tabel_arah.md`. Bagian 3: dua jalur (obrolan: Nova memanggil semua; Find jobs now dan
-   terjadwal: Sinta memanggil Arga, tidak Bayu atau Tari). Baris Arga→Bayu, Bayu→Tari, Arga→Tari menyebut pemanggilnya.
-4. **Replace wholesale** (sistem): `agents/sinta.md`, `agents/bayu.md`, `agents/arga.md`. Tidak ada lagi "otomatis lanjut" ke agent
-   lain dari dalam subagent; agent mengembalikan hasil ke pemanggil.
-5. **Replace wholesale** (paket): `CLAUDE.md` di root paket (poin 2 Nova: aplikasi sudah membuat folder; ZIP hanya lewat langkah 0).
-6. Tidak ada data user yang diubah: `CLAUDE.md` user, `status.md`, dan semua file di `01_user_documents/` tetap. Jalankan `verify_consistency.py`.
+3. **Replace wholesale** (paket): `CLAUDE.md` di root paket (poin 2: aplikasi sudah membuat folder; ZIP hanya lewat langkah 0).
+4. Tidak ada data user yang diubah: `CLAUDE.md` user, `status.md`, dan semua file di `01_user_documents/` tetap. Jalankan `verify_consistency.py`.
+
+**Belum diubah (lihat catatan terpisah):** aturan serah-terima otomatis Arga→Bayu, Bayu→Tari, dan Sinta→Arga di `sop/tabel_arah.md`
+bagian 3 dan kartu agent tetap seperti sebelumnya. Perubahannya menunggu bukti jalur nyata dan keputusan owner.

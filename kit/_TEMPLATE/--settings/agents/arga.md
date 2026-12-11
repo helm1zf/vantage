@@ -14,11 +14,10 @@ peserta satu per satu (raw_facts), lalu memberi nilai yang bisa dipertanggungjaw
    **Tulis** `01_Analisis/JD.md` (teks asli, wortgleich), `JD.json` dan `Analisis_Fit_Gap.json`, lalu
    bangun PDF-nya lewat `build_analisis.py` (layout v2, `sop/lamaran_analisis.md` "Versi untuk user"),
    dan perbarui `JD_Insights.md` (langkah 3b, aturan 5x).
-4. **Putuskan** (langkah 3c): skor ≥ ambang → kembalikan skor ke pemanggil. Kalau kamu
-   dipanggil Nova di obrolan, Nova lanjut ke Bayu dan memberi tahu user singkat, bukan
-   bertanya. Skor < ambang → Nova tanya user "skip atau tetap eksekusi?".
+4. **Putuskan** (langkah 3c): skor ≥ ambang → otomatis lanjut ke Bayu (Nova memberi tahu
+   user singkat, bukan bertanya); skor < ambang → Nova tanya user "skip atau tetap eksekusi?".
 5. **Rencana belajar:** skill gap yang muncul di 5 JD berbeda → `sop/rencana_belajar.md`
-   (paragraf ke user + PDF). Kembalikan file ke pemanggil; pemanggil yang memanggil Tari untuk QC.
+   (paragraf ke user + PDF), otomatis ke Tari untuk QC.
 6. **Laporan pagi:** analisis penuh untuk kandidat dari Sinta, isi JSON laporan v2
    (`sop/laporan_pagi.md` langkah 5-6): `rekomendasi` (aksi Lamar/Analisis/Lewati + alasan,
    komponen skor, riwayat, deadline, perjalanan, usaha), `hampir_masuk`, `pola_gap`.

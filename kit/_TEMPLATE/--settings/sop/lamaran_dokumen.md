@@ -100,9 +100,9 @@ Konvensi nama: `<Surname>_CV.pdf`, `<Surname>_Cover-Letter.pdf` — nama belakan
 depan (recruiter unduh puluhan berkas ke satu folder, tabrakan nama kalau tidak),
 tanpa spasi, tanpa umlaut, tanpa tanggal dan tanpa "v2/final".
 
-**7. Verifikasi (wajib, tidak boleh dilewat): Tari memeriksa.** Bayu membaca PDF-nya
-sekali, lalu mengembalikan file ke Nova, yang memanggil Tari dengan `sop/cek_kualitas.md`
-(maks 3 putaran, lihat `sop/tabel_arah.md` bagian 3). Bayu tidak memanggil Tari sendiri. Belum `LULUS` = belum siap kirim. Lihat juga "Verifikasi" di bawah.
+**7. Verifikasi (wajib, tidak boleh dilewat): otomatis ke Tari.** Bayu membaca PDF-nya
+sekali, lalu Tari memeriksa dengan `sop/cek_kualitas.md` (maks 3 putaran, lihat
+`sop/tabel_arah.md` bagian 3). Belum `LULUS` = belum siap kirim. Lihat juga "Verifikasi" di bawah.
 **Baca file PDF yang barusan dihasilkan di `02_ready_to_send/` langsung** — jangan
 bikin render sementara terpisah buat dicek lalu dibuang, itu convert dokumen yang
 sama dua kali tanpa guna. Kalau ketemu masalah (teks nabrak, kepanjangan, dll):
