@@ -1965,8 +1965,8 @@ $("view").onclick = (e) => {
   const rtab = e.target.closest("[data-rtab]");
   if (rtab){ state.rtab = rtab.dataset.rtab; render(); return; }
   if (e.target.closest("#lpSched .sw")){ const t = ($("schT") || {}).value || "07:00"; return schedSet(!(SCHED && SCHED.registered), t); }
-  if (e.target.closest('#lpSched [data-act="retry"]')) return runReport();
-  if (e.target.closest('#lpSched [data-act="sched-on"]')) return schedSet(true, SCHED_TIME || ($("schT") || {}).value || "07:00");
+  // Both Try again buttons of the schedule card call the real scheduler action (sched_set) and refresh its status. They never open a chat.
+  if (e.target.closest('#lpSched [data-act="retry"]') || e.target.closest('#lpSched [data-act="sched-on"]')) return schedSet(true, SCHED_TIME || ($("schT") || {}).value || "07:00");
   if (e.target.closest('#lpSched [data-act="sched-retry"]')) return loadSched();
   if (e.target.closest("#btnLpRun")) return runReport();
   if (e.target.closest("#btnLpCancel")) return lpStop();

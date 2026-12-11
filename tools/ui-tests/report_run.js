@@ -133,5 +133,19 @@ async function open(extra){
  t(await p.evaluate(()=>document.getElementById('schT').value==='08:25'),'the time of the refused task stays (08:25)');
  await p.close(); await r.b.close();
 
+ // 16. the last scheduled run failed: Try again in the schedule card calls sched_set and refreshes sched_status; it does not open a chat and sends nothing to Nova
+ r=await open({nova_status:{installed:true,logged_in:true},sched_status:{supported:true,registered:true,time:'07:00',last_end:1999000000,last_ok:false,last_error:'Sinta crashed: disk unavailable'},sched_set:{supported:true,registered:true,time:'07:00',last_end:1999000000,last_ok:false}}); p=r.p;
+ let before=await sent(p);
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(/Last run failed/.test(sl)&&await p.evaluate(()=>!!document.querySelector('#lpSched [data-act="retry"]')),'a failed scheduled run offers Try again in the schedule card');
+ await p.evaluate(()=>{ window.__extra.sched_status={supported:true,registered:true,time:'07:00',last_end:1999000000,last_ok:true}; });
+ await p.click('#lpSched [data-act="retry"]'); await p.waitForTimeout(500);
+ const setCalls=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_set').map(c=>c.args));
+ t(setCalls.length===1&&setCalls[0].on===true&&setCalls[0].time==='07:00','Try again calls sched_set once with on:true and the chosen time ('+JSON.stringify(setCalls)+')');
+ t(await sent(p)===before,'Try again on the schedule card sends nothing to Nova and opens no chat');
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(!/Last run failed/.test(sl),'the status is refreshed from sched_status after the retry: "'+sl.slice(0,100)+'"');
+ await p.close(); await r.b.close();
+
  console.log(bad?('FAILED '+bad+' (passed '+ok+')'):('report_run: all '+ok+' checks passed')); process.exit(bad?1:0);
 })();
