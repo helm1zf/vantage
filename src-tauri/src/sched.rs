@@ -516,6 +516,7 @@ pub(crate) fn record_run(root: &Path, start: i64, ok: bool, error: &str, denied:
 // The lock file itself is never deleted (deleting it would let two runs hold "the lock" on two different files).
 // A launch that loses the race exits with BUSY_EXIT, so whoever started it (the page, the daily task) can tell it did not run.
 pub const BUSY_EXIT: i32 = 3;
+type RunResult = (Result<(), String>, Vec<String>);
 #[derive(Debug)]
 pub(crate) struct RunLock { _file: fs::File }
 #[derive(Debug, PartialEq)]
@@ -540,7 +541,7 @@ fn lock_busy(root: &Path) -> Result<bool, String> {
 pub fn run_scheduled(root: &str) -> i32 {
     run_scheduled_with(Path::new(root), &run_attempts)
 }
-pub(crate) fn run_scheduled_with(root: &Path, runner: &dyn Fn(&Path) -> (Result<(), String>, Vec<String>)) -> i32 {
+pub(crate) fn run_scheduled_with(root: &Path, runner: &dyn Fn(&Path) -> RunResult) -> i32 {
     let start = now_ts();
     // Every outcome is written to the state file, so the page shows it the next time the app opens (the run itself has no window).
     let finish = |ok: bool, error: &str, denied: Vec<String>| {
