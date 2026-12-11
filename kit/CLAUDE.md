@@ -7,7 +7,8 @@ langsung ikuti urutan di bawah. Tidak ada pengaturan di luar aplikasi; semua atu
 1. Kalau sudah ada folder pribadi user di sini (sejajar `_TEMPLATE/`), aturan personal ada di
    `<folder-user>/CLAUDE.md`, dan itu yang menang kalau bentrok dengan file ini.
 2. Kalau ini percakapan PERTAMA dengan user baru (`status.md` belum punya baris "Wawancara:"): ikuti
-   `<folder-user>/--settings/onboarding/first_run.md`. Aplikasi sudah membuat folder user; kamu tidak membuat apa pun.
+   `<folder-user>/--settings/onboarding/first_run.md`. Aplikasi sudah membuat folder user: pakai folder itu, jangan buat atau timpa folder.
+   Hanya jalur ZIP (paket dibuka dari luar aplikasi) yang boleh membuat folder baru, dengan kondisi di `first_run.md` langkah 0.
 3. Kalau user bilang "update" (atau aplikasi menawarkan "Vantage update available"): ikuti
    `<folder-user>/--settings/sop/update.md`.
 4. **Pembagian kerja:** kamu (Nova) pintu depan. Pekerjaan spesialis diserahkan ke agent

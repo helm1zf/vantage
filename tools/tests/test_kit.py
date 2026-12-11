@@ -361,6 +361,13 @@ class NoStaleConcepts(unittest.TestCase):
         ("Chat mana pun boleh memulai pekerjaan apa pun", "chats do their own agent's work; hand-offs are done by the receiving chat"),
         ("Nova DILARANG", "the interview coach is Laras"),
         ("Sikap Mental Nova", "the interview coach is Laras"),
+        ("Otomatis lanjut ke Arga", "subagents cannot call subagents: the caller starts the next agent"),
+        ("Otomatis lanjut ke Tari", "subagents cannot call subagents: the caller starts the next agent"),
+        ("Otomatis ke Tari", "subagents cannot call subagents: the caller starts the next agent"),
+        ("otomatis lanjut ke Bayu", "subagents cannot call subagents: the caller starts the next agent"),
+        ("otomatis ke Tari", "subagents cannot call subagents: the caller starts the next agent"),
+        ("kamu tidak membuat apa pun", "the app creates the user folder; a ZIP start is the only exception (first_run langkah 0)"),
+        ("folder user baru (salinan", "the app creates the user folder; a ZIP start is the only exception (first_run langkah 0)"),
     ]
     def test_no_stale_phrase_is_left_in_the_kit(self):
         hits = []
@@ -547,6 +554,57 @@ class Aggregators(unittest.TestCase):
         rep.zoom = 0.85; self.assertIn("zoom:0.85", rep.html())
         three = b.Report(dict(full, rekomendasi=ten["rekomendasi"][:3])).html()
         self.assertNotIn("ads brk", three); self.assertLess(three.index('class="act-t"'), three.index("Firma 0"), "few ads: one flowing page, needs-you first")
+
+
+class FolderAndHandoffRules(unittest.TestCase):
+    """Dec 2026 rules: desktop uses the folder the app made (never copy or overwrite); the ZIP path has explicit conditions;
+    install is a separate, asked-once step; sub-agents never call other sub-agents."""
+    def read(self, *parts):
+        return open(os.path.join(TEMPLATE, *parts), encoding="utf-8").read()
+
+    def test_first_run_has_folder_step_with_zip_conditions(self):
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("## Langkah 0", t)
+        self.assertIn("Pakai folder itu", t)
+        self.assertIn("Jalur ZIP", t)
+        self.assertIn("tidak ada folder user di samping `_TEMPLATE/`", t)
+        self.assertIn("Tanya sekali dulu", t)
+
+    def test_nova_card_does_not_create_the_user_folder(self):
+        t = self.read("--settings", "agents", "nova.md")
+        self.assertNotIn("folder user baru (salinan", t)
+        self.assertIn("jangan menyalin `_TEMPLATE/`", t)
+
+    def test_kit_root_rules_match_the_folder_step(self):
+        root = open(os.path.join(ROOT, "kit", "CLAUDE.md"), encoding="utf-8").read()
+        self.assertIn("first_run.md` langkah 0", root)
+        self.assertIn("jangan buat atau timpa folder", root)
+
+    def test_check_is_separate_from_install_and_asks_once(self):
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("**cek** (boleh langsung, tanpa izin)", t)
+        self.assertIn("doctor.py` hanya membaca", t)
+        self.assertIn("Boleh aku pasang?", t)
+        self.assertIn("tidak menjawab", t)
+        self.assertIn("jangan tanya lagi di sesi ini", t)
+        self.assertIn("tanpa persetujuan user", t)
+        self.assertNotIn("bantu pasang Google Chrome", t)
+
+    def test_subagents_do_not_start_other_subagents(self):
+        arga = self.read("--settings", "agents", "arga.md")
+        bayu = self.read("--settings", "agents", "bayu.md")
+        sinta = self.read("--settings", "agents", "sinta.md")
+        self.assertNotIn("otomatis lanjut ke Bayu", arga)
+        self.assertNotIn("Otomatis ke Tari", bayu)
+        self.assertIn("Bayu tidak memanggil Tari", self.read("--settings", "sop", "lamaran_dokumen.md"))
+        self.assertIn("Kamu tidak memanggil Bayu atau Tari", sinta)
+        self.assertIn("Sinta **tidak** memanggil Bayu atau Tari", self.read("--settings", "sop", "tabel_arah.md"))
+
+    def test_app_path_stops_after_arga(self):
+        t = self.read("--settings", "sop", "tabel_arah.md")
+        self.assertIn("aplikasi menjalankan Sinta sebagai sesi", t)
+        self.assertIn("Sinta **tidak** memanggil Bayu atau Tari", t)
+
 
 if __name__ == "__main__":
     unittest.main()
