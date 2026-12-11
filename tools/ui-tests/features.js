@@ -20,14 +20,14 @@ exports.TABS = {
     attention: {what:'Needs attention: interview date missing, mark as followed up', checks:[T('data.js',/interview date|draft to Arga/i),T('buttons.js',/followed up|due list|Needs attention/i)], controls:['[data-dismiss]']},
     cards:     {what:'Cards the features add (Needs a look, since last visit) in one area; no Customize bar, Today card or backup card', checks:[T('integration.js',/no page errors|layout|health card|Customize|undefined text|Needs attention/i)], controls:['#btnWReset']},
     steps:     {what:'Getting-started card points at the first step not done (a thin profile = Raka), never "applying with Nova"', checks:[T('realdata.js',/card points|card does not say/)], controls:[]},
-    nodata:    {what:'First screen of a new user: one accent button that opens a chat', checks:[T('firstrun.js',/first screen|first draw/i)], controls:['#spGo']},
+    nodata:    {what:'First screen of a new user: one accent button that opens a chat', checks:[T('firstrun.js',/first screen|first draw/i),T('first_journey.js',/.*/)], controls:['#spGo']},
   }},
   laporan: {title:'Morning report', features:{
     sweep:     {what:'Every button on the tab does something (nothing is a fake button)', checks:[T('deadbtn.js',/laporan\.sweep/)], controls:[]},
-    page:      {what:'Report tabs (today / considered / search), no junk text, old reports labelled', checks:[T('morning.js',/undefined|Invalid|NaN|null|Fit\/Gap|tabs|first tab|Search tab|Considered|older report|sideways|morning\.cards/i),T('badreport.js',/.*/)], controls:['[data-rtab]','[data-reprange]','[data-rep]']},
+    page:      {what:'Report tabs (today / considered / search), no junk text, old reports labelled', checks:[T('report_run.js',/.*/),T('morning.js',/undefined|Invalid|NaN|null|Fit\/Gap|tabs|first tab|Search tab|Considered|older report|sideways|morning\.cards/i),T('badreport.js',/.*/)], controls:['[data-rtab]','[data-reprange]','[data-rep]']},
     answer:    {what:'Go and "score feels wrong" go straight to the agent; Skip is written by a script and the card stays away (also near misses)', checks:[T('morning.js',/accent button|top recommendation|quiet while/i),T('buttons.js',/Go|Skip|Score feels wrong|👍|Message ready|reference in an English/i),T('fixes.js',/laporan\.answer/)], controls:[]},
-    schedule:  {what:'Real OS schedule: switch, next/last run, failures, refusals', checks:[T('morning.js',/timer|schedule|switch|OS task|runs while|failed run|sched_set|registered|refused|status|Find jobs now/i)], controls:['#btnLpRun','#btnLpCancel','#btnLpEdit']},
-    search:    {what:'Search settings drawer (keywords, places, match threshold)', checks:[T('morning.js',/search and schedule share/i)], controls:['#btnSsSave','#btnSsRun','#btnSsFill','#ssMaxDn','#ssMaxUp','[data-v]']},
+    schedule:  {what:'Real OS schedule: switch, next/last run, failures, refusals', checks:[T('morning.js',/timer|schedule|switch|OS task|runs while|failed run|sched_set|registered|refused|status|Find jobs now/i)], controls:['#btnLpRun','#btnLpCancel','#btnLpEdit','#btnLpRetry','#btnLpSignIn']},
+    search:    {what:'Search settings drawer (keywords, places, match threshold)', checks:[T('morning.js',/search and schedule share/i)], controls:['#btnRsChange','#btnSsSave','#btnSsRun','#btnSsFill','#ssMaxDn','#ssMaxUp','[data-v]']},
   }},
   apps: {title:'Applications', features:{
     sweep:     {what:'Every button on the tab does something (nothing is a fake button)', checks:[T('deadbtn.js',/apps\.sweep/)], controls:[]},
