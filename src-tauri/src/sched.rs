@@ -655,7 +655,22 @@ mod tests {
     // Another test may be starting a process at this very moment: for the short time between its fork and exec it still shares our lock file, so a lock we just released can look held for a few milliseconds. Wait for that instead of asserting on one instant.
     fn wait_free(root: &Path) {
         let t0 = Instant::now();
-        while lock_busy(root).unwrap_or(false) && t0.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(5)); }
+        loop {
+            match lock_busy(root) {
+                Ok(false) => return,
+                Ok(true) if t0.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(5)),
+                other => panic!("the lock is not free (5 s of looking): {other:?}"),
+            }
+        }
+    }
+    // A run after a look: the look's own open file can be copied into another test's new process for a few ms, so a run that finds the lock busy is asked again (a real holder would stay).
+    fn run_when_free(root: &Path, runner: &dyn Fn(&Path) -> RunResult) -> i32 {
+        let t0 = Instant::now();
+        loop {
+            let code = run_scheduled_with(root, None, runner);
+            if code != BUSY_EXIT || t0.elapsed() > Duration::from_secs(5) { return code; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     fn dt(s: &str) -> NaiveDateTime { NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap() }
 
@@ -1041,7 +1056,7 @@ mod tests {
         assert!(st.ok && st.error.is_empty() && st.end >= st.start, "the loser must not touch the state: {st:?}");
         // The lock is free again once the result is saved, and a later run works.
         wait_free(&root);
-        assert_eq!(run_scheduled_with(&root, None, &|_| (Err("later".into()), vec![])), 1);
+        assert_eq!(run_when_free(&root, &|_| (Err("later".into()), vec![])), 1);
         assert_eq!(read_state(&root).error, "later");
     }
 
@@ -1052,12 +1067,10 @@ mod tests {
         let r = run_scheduled_with(&root, None, &|root| { assert!(lock_busy(root).unwrap(), "held during the run"); (Ok(()), vec![]) });
         assert_eq!(r, 0);
         assert!(read_state(&root).ok, "the state is saved by the time the run returns");
-        wait_free(&root);
-        assert!(!lock_busy(&root).unwrap(), "released after the state is saved");
+        wait_free(&root);   // released after the state is saved
         // A panicking run still releases the lock (a crash or kill is released by the OS).
-        let _ = std::panic::catch_unwind(|| run_scheduled_with(&root, None, &|_| panic!("boom")));
+        let _ = std::panic::catch_unwind(|| run_when_free(&root, &|_| panic!("boom")));
         wait_free(&root);
-        assert!(!lock_busy(&root).unwrap());
         // The lock cannot be opened: nothing runs and the state is left alone.
         let before = read_state(&root);
         fs::remove_file(lock_path(&root)).unwrap();
@@ -1149,8 +1162,30 @@ mod tests {
         assert_eq!(log.lines().count(), 1, "only one process ran: {log}");
         let st = read_state(&root);
         assert!(st.ok && st.error.is_empty(), "one consistent final state: {st:?}");
-        wait_free(&root);
-        assert!(!lock_busy(&root).unwrap(), "the lock is free at the end");
+        // Looked at from a fresh, single-threaded process. A probe made in this test process is not a clean look: every other test that starts a
+        // process in the meantime copies our open files into it until its exec finishes (a few ms, longer when the computer is busy), and a
+        // copy of a probe's handle keeps the lock looking held. The new process has no such neighbours; only a real holder can make it busy.
+        let free = Command::new(&exe).args(["--exact", "sched::tests::child_probe_lock_is_free", "--nocapture", "--test-threads=1"])
+            .env("VANTAGE_SCHED_PROBE_CHECK", &root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+        assert_eq!(free.code(), Some(0), "the lock is free at the end (10 = still held by a process, 11 = unreadable)");
+    }
+    // The clean look: exit 0 when the lock can be taken, 10 when someone holds it, 11 when it cannot be read.
+    #[test]
+    fn child_probe_lock_is_free() {
+        let Some(root) = std::env::var_os("VANTAGE_SCHED_PROBE_CHECK") else { return };
+        std::process::exit(match lock_busy(Path::new(&root)) { Ok(false) => 0, Ok(true) => 10, Err(_) => 11 });
+    }
+
+    #[test]
+    fn the_clean_look_sees_a_real_holder_and_a_released_lock() {
+        let (root, _) = folder_with_report("clean-look", "2026-11-09");
+        let exe = std::env::current_exe().unwrap();
+        let look = || Command::new(&exe).args(["--exact", "sched::tests::child_probe_lock_is_free", "--nocapture", "--test-threads=1"])
+            .env("VANTAGE_SCHED_PROBE_CHECK", &root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().code();
+        let held = RunLock::take(&root).unwrap();
+        assert_eq!(look(), Some(10), "a held lock is seen as held");
+        drop(held);
+        assert_eq!(look(), Some(0), "a released lock is seen as free");
     }
 
     #[test]
