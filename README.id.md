@@ -102,7 +102,7 @@ Materi, lamaran, dan laporanmu tidak pernah ditimpa. *What's new* menampilkan pe
 
 - Semua data tetap di folder Vantage di komputermu.
 - Aplikasi sendiri menulis pengaturanmu, salinan Inbox, dan perubahan tracker (memindah, menambah, atau menghapus lamaran) serta membuat ekspor; setiap perubahan tracker dicatat di `app_changes.log`.
-- Agen bekerja di folder Vantage kamu dan berjalan di Claude Code milikmu dengan shell penuh: mereka bisa menjalankan Python, memasang paket yang dibutuhkan skrip, dan membaca file di tempat lain di komputermu kalau kamu menunjuknya. Mereka tidak meminta persetujuan per perintah. `sudo` ditolak, dan mereka diminta bertanya dulu sebelum menghapus apa pun yang kamu buat. Ini pilihan yang disengaja: versi sebelumnya hampir tidak mengizinkan apa-apa dan agen terus menolak pekerjaan biasa. Kalau kamu lebih suka memeriksa tiap perintah, pakai Claude Code langsung di folder itu, bukan lewat aplikasi.
+- Agen bekerja di folder Vantage kamu dan berjalan di Claude Code milikmu. Shell mereka dibatasi pada skrip bawaan kit (daftarnya di `--settings/scripts/script_inventory.json`); `sudo`, instalasi, Python lain, dan perintah berantai ditolak. Mereka bisa membaca dan menulis file dengan alat file mereka, dan membaca file di tempat lain di komputermu kalau kamu menunjuknya. Mereka diminta bertanya dulu sebelum menghapus apa pun yang kamu buat. Setiap proses menyimpan instruksinya di folder sementara yang privat, dan folder itu dihapus saat proses selesai. Vantage butuh Claude Code 2.1.281 atau lebih baru dan memberi tahu kalau versimu lebih lama.
 - Tidak ada yang dikirim ke mana pun selain permintaanmu ke Claude, halaman web yang dibuka agen untuk pencarian, dan pengecekan pembaruan di GitHub.
 
 ## Pengembangan

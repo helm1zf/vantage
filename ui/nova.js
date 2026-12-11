@@ -356,10 +356,25 @@ function novaStatus(c){
   return `<span>typing…</span>`;
 }
 
-function novaCanSignIn(){ return !!(nova.cli && nova.cli.installed && !["blocked", "check_failed"].includes(nova.cli.state)); }
+function novaCanSignIn(){ return !!(nova.cli && nova.cli.installed && !["blocked", "check_failed", "update_required"].includes(nova.cli.state)); }
+// The backend's plain-English messages that the user can act on, in the user's language (the rest is shown as it comes).
+function novaBackendMsg(text){
+  const t = String(text || "");
+  const u = t.match(/^Claude Code must be updated: Vantage needs version ([\d.]+) or newer, and this computer has ([\d.]+)\./);
+  if (u) return ft(`Claude Code must be updated: Vantage needs version ${u[1]} or newer, and this computer has ${u[2]}. Update it (run \`claude update\` in a terminal), then check again.`,
+    `Claude Code muss aktualisiert werden: Vantage braucht Version ${u[1]} oder neuer, auf diesem Computer ist ${u[2]}. Aktualisiere es (führe \`claude update\` im Terminal aus) und prüfe dann erneut.`,
+    `Claude Code harus diperbarui: Vantage butuh versi ${u[1]} atau lebih baru, sedangkan komputer ini punya ${u[2]}. Perbarui (jalankan \`claude update\` di terminal), lalu periksa lagi.`);
+  if (t.startsWith("Vantage could not create its private working files")) return ft(t,
+    "Vantage konnte seine privaten Arbeitsdateien für diesen Lauf nicht anlegen (der temporäre Ordner ist voll oder nicht beschreibbar). Gib Speicherplatz frei oder prüfe die Rechte des temporären Ordners und versuche es erneut.",
+    "Vantage tidak bisa membuat file kerja pribadinya untuk proses ini (folder sementara penuh atau tidak bisa ditulis). Kosongkan ruang penyimpanan atau periksa izin folder sementara, lalu coba lagi.");
+  return t;
+}
 function novaSetup(){
   const c = nova.cli;
   if (!c) return `<section class="panel nsetup"><div class="empty"><i class="spin"></i> Checking Claude Code…</div></section>`;
+  if (c.state === "update_required"){
+    return `<section class="panel nsetup"><div class="empty"><b>${esc(novaBackendMsg(c.detail))}</b><br><br><button class="btn primary" data-nw="recheck">${esc(trText("Check again"))}</button></div></section>`;
+  }
   if (["blocked", "check_failed"].includes(c.state)){
     const message = c.state === "blocked"
       ? ft("This computer could not start Claude Code.", "Dieser Computer konnte Claude Code nicht starten.", "Komputer ini tidak bisa menjalankan Claude Code.")
@@ -645,7 +660,7 @@ async function novaSend(say, opts){
       if (!st.draft) st.draft = input;
       if (att.length) nova.att[c.id] = [...new Map([...att, ...novaAtt(c.id)].map(file => [file.name, file])).values()];
     }
-    st.run.error = String(e); novaFinish(c.id);
+    st.run.error = novaBackendMsg(String(e)); novaFinish(c.id);
   }
 }
 // Checks every few seconds whether the running reply has ended; its own events fill the live bubble when they arrive.
@@ -811,6 +826,7 @@ const NOVA_TIDY_ACK = {en:"Got your files from the Inbox. I'm sorting them now a
 async function novaTidy(){
   if (!nova.cli || !nova.cli.logged_in){ try { nova.cli = await invoke("nova_status"); } catch {} }
   // Not connected yet: the Nova tab shows how to install Claude Code or sign in.
+  if (nova.cli && nova.cli.state === "update_required"){ toast(novaBackendMsg(nova.cli.detail)); return dockOpen("raka"); }
   if (!nova.cli || !nova.cli.logged_in){
     toast(!nova.cli || !nova.cli.installed
       ? ft("Claude Code is not installed yet: Raka needs it to sort your files. Opening the setup.", "Claude Code ist noch nicht installiert: Raka braucht es zum Sortieren. Die Einrichtung öffnet sich.", "Claude Code belum terpasang: Raka butuh itu untuk merapikan file. Membuka pengaturannya.")

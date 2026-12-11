@@ -1163,7 +1163,7 @@ function drawSched(){
   else {
     st = ft("Next: ", "Nächster Lauf: ", "Berikutnya: ") + `<b>${esc(s.next ? schedWhen(s.next) : time)}</b>`;
     if (s.last_end && s.last_ok) st += " · " + ft("Last: ", "Zuletzt: ", "Terakhir: ") + esc(schedWhen(s.last_end));
-    if (s.last_end && !s.last_ok) st += ` · <b class="warn-t">${ft("Last run failed: ", "Letzter Lauf fehlgeschlagen: ", "Terakhir gagal: ")}${esc(s.last_error || "")}</b> <button class="btn" data-act="retry">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>`;
+    if (s.last_end && !s.last_ok) st += ` · <b class="warn-t">${ft("Last run failed: ", "Letzter Lauf fehlgeschlagen: ", "Terakhir gagal: ")}${esc(typeof novaBackendMsg === "function" ? novaBackendMsg(s.last_error || "") : (s.last_error || ""))}</b> <button class="btn" data-act="retry">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>`;
   }
   const reason = SCHED_REASON || s.reason || (!s.last_end && s.last_error) || "";
   const canRetry = SCHED_REFUSED ? SCHED_CAN_RETRY : s.can_retry !== false;

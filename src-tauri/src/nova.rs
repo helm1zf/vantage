@@ -84,10 +84,24 @@ fn claude_cmd(bin: &Path) -> Command {
 
 // What the page shows about the connection. `state` says WHY Claude Code is not ready, so the page can tell the user the right next step:
 // "missing" (not installed), "blocked" (the file is there but this computer will not start it), "not_logged_in",
-// "check_failed" (the check itself failed or timed out: try again), "ready". installed/logged_in keep their old meaning.
+// "check_failed" (the check itself failed or timed out: try again), "update_required" (installed, but older than MIN_CLAUDE), "ready". installed/logged_in keep their old meaning.
 #[derive(Serialize, Debug)]
 pub struct CliStatus { installed: bool, version: String, logged_in: bool, method: String, plan: String, pub(crate) state: String, pub(crate) detail: String }
 
+// The oldest Claude Code Vantage can start. Per Anthropic's changelog: `--permission-prompts none` came in 2.1.259 and `--agents` taking a
+// file path together with `-p` in 2.1.281; older versions either stop at an unknown option or ignore the file.
+pub(crate) const MIN_CLAUDE: (u32, u32, u32) = (2, 1, 281);
+// "2.1.314 (Claude Code)" -> (2, 1, 314). None when the text does not start with a version.
+pub(crate) fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let first = text.split_whitespace().next()?;
+    let mut p = first.split('.');
+    let v = (p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?.split(['-', '+']).next()?.parse().ok()?);
+    Some(v)
+}
+pub(crate) fn update_message(found: (u32, u32, u32)) -> String {
+    let f = |v: (u32, u32, u32)| format!("{}.{}.{}", v.0, v.1, v.2);
+    format!("Claude Code must be updated: Vantage needs version {} or newer, and this computer has {}. Update it (run `claude update` in a terminal), then check again.", f(MIN_CLAUDE), f(found))
+}
 // How long one quick check of Claude Code may take before it counts as "check_failed" (a stuck CLI must never hang Vantage).
 pub(crate) const CHECK_LIMIT: Duration = Duration::from_secs(20);
 
@@ -139,6 +153,12 @@ pub(crate) fn connection(bin: Option<&Path>, limit: Duration) -> CliStatus {
         Probe::Ran { ok: false, .. } => { s.state = "check_failed".into(); s.detail = "Claude Code did not start properly.".into(); return s; }
         Probe::Ran { stdout, .. } => s.version = stdout.trim().to_string(),
     }
+    // Older than the lowest version that knows every option Vantage passes: say so before anything starts. An unreadable version is not proof of an old one.
+    if let Some(v) = parse_version(&s.version).filter(|v| *v < MIN_CLAUDE) {
+        s.state = "update_required".into();
+        s.detail = update_message(v);
+        return s;
+    }
     match bounded(claude_cmd(bin).args(["auth", "status"]), limit) {
         Probe::Start(e) => { s.state = "blocked".into(); s.detail = e; }
         Probe::Timeout => { s.state = "check_failed".into(); s.detail = "The sign-in check took too long.".into(); }
@@ -154,6 +174,19 @@ pub(crate) fn connection(bin: Option<&Path>, limit: Duration) -> CliStatus {
         },
     }
     s
+}
+
+// Before a named chat or the scheduled Sinta starts: the version of the Claude Code file, checked once per file and change date.
+// Only a version known to be too old stops the run (Err with the update message); a check that fails is left to the run itself.
+pub(crate) fn version_gate(bin: &Path) -> Result<(), String> {
+    static SEEN: Mutex<Option<(PathBuf, Option<std::time::SystemTime>, bool)>> = Mutex::new(None);
+    let stamp = fs::metadata(bin).and_then(|m| m.modified()).ok();
+    if let Some((p, t, ok)) = SEEN.lock().unwrap().as_ref() { if p == bin && *t == stamp && *ok { return Ok(()); } }
+    if let Probe::Ran { ok: true, stdout } = bounded(claude_cmd(bin).arg("--version"), CHECK_LIMIT) {
+        if let Some(v) = parse_version(stdout.trim()).filter(|v| *v < MIN_CLAUDE) { return Err(update_message(v)); }
+        *SEEN.lock().unwrap() = Some((bin.to_path_buf(), stamp, true));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -328,21 +361,68 @@ pub(crate) fn folder_name_problem(root: &Path) -> Option<String> {
     Some(format!("Important: the user's folder name \"{name}\" has the character(s) {list}, so Vantage cannot allow the kit's scripts there (they are refused, nothing is run). Tell the user in plain words to rename the folder without those characters, then try again; do not try another way to run the scripts."))
 }
 
-// A small file for one run (the permission rules, the agent, the note), so a long command line never hits the system limit: Windows allows
-// about 32,000 characters in all, 8,000 through a .cmd launcher, and these alone used to be 20,000 to 40,000. The file is named by its content
-// and kept in a folder only the user can open; None when it cannot be written (the caller then passes the text on the command line).
-pub(crate) fn run_file(kind: &str, ext: &str, content: &str) -> Option<PathBuf> {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    content.hash(&mut h);
-    let dir = std::env::temp_dir().join("vantage-cli");
-    fs::create_dir_all(&dir).ok()?;
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)); }
-    let path = dir.join(format!("{kind}-{:016x}.{ext}", h.finish()));
-    if fs::read_to_string(&path).is_ok_and(|old| old == content) { return Some(path); }
-    fs::write(&path, content).ok()?;
-    Some(path)
+// Private working files of ONE run (the permission rules, the agent, the note). They are files, never command-line text, for two reasons:
+// the line would hit the system limit (Windows allows about 32,000 characters in all, 8,000 through a .cmd launcher; these alone were
+// 20,000 to 40,000), and the note holds the user's own text, which must not show in the process list or in logs.
+// Each run gets its own new folder in the user's temp folder: created fresh (it fails instead of reusing an existing name, so a planted
+// folder or link is never followed), readable by the user only (0700 folder, 0600 files on Mac and Linux; the Windows temp folder is already
+// per user), and removed again when this value is dropped: run finished, stopped by the user, or never started.
+// If the folder cannot be made, the run does not start: there is no fallback that puts the text on the command line.
+#[derive(Debug)]
+pub(crate) struct RunFiles { dir: PathBuf }
+const RUN_DIR_PREFIX: &str = "vantage-run-";
+// A run lasts 45 minutes at most, so a folder this old belongs to a crashed app, not to a run.
+const RUN_DIR_STALE: Duration = Duration::from_secs(12 * 3600);
+pub(crate) const STORAGE_ERROR: &str = "Vantage could not create its private working files for this run (the temporary folder is full or not writable). Free some disk space or check the permissions of the temporary folder, then try again.";
+static RUN_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl RunFiles {
+    pub(crate) fn create_in(base: &Path) -> Result<RunFiles, String> {
+        for _ in 0..16 {
+            let n = RUN_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let dir = base.join(format!("{RUN_DIR_PREFIX}{}-{t:x}-{n}", std::process::id()));
+            let mut b = fs::DirBuilder::new();
+            #[cfg(unix)]
+            { use std::os::unix::fs::DirBuilderExt; b.mode(0o700); }
+            match b.create(&dir) {
+                Ok(()) => return Ok(RunFiles { dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(STORAGE_ERROR.into()),
+            }
+        }
+        Err(STORAGE_ERROR.into())
+    }
+    // Writes one file (a new file only) and returns its path. The content never leaves this file.
+    pub(crate) fn write(&self, name: &str, content: &str) -> Result<PathBuf, String> {
+        use std::io::Write;
+        let path = self.dir.join(name);
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; o.mode(0o600); }
+        let mut f = o.open(&path).map_err(|_| STORAGE_ERROR.to_string())?;
+        f.write_all(content.as_bytes()).map_err(|_| STORAGE_ERROR.to_string())?;
+        f.flush().map_err(|_| STORAGE_ERROR.to_string())?;
+        Ok(path)
+    }
+    // For `--print-cli-args` only: the probe tool runs the real CLI after this process ends, so the files must stay.
+    pub(crate) fn keep(self) { std::mem::forget(self); }
+}
+impl Drop for RunFiles {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.dir); }
+}
+pub(crate) fn sweep_stale_run_files() { sweep_run_files(&std::env::temp_dir(), RUN_DIR_STALE); }
+// At app start: removes the folders of runs that a crash left behind, and the shared folder of the older version (it held the notes by content).
+pub(crate) fn sweep_run_files(base: &Path, max_age: Duration) {
+    let _ = fs::remove_dir_all(base.join("vantage-cli"));
+    let Ok(rd) = fs::read_dir(base) else { return };
+    for e in rd.flatten() {
+        if !e.file_name().to_string_lossy().starts_with(RUN_DIR_PREFIX) { continue; }
+        let Ok(m) = fs::symlink_metadata(e.path()) else { continue };
+        if !m.is_dir() { continue; }
+        if m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= max_age) { let _ = fs::remove_dir_all(e.path()); }
+    }
 }
 
 // Commands approved in a chat card pass only when they are exactly one of the kit's own script rules. Any other command is refused,
@@ -364,12 +444,25 @@ read older days there when the user refers to something you do not see."
 }
 // Guidance in the prompt, not enforcement: the tool settings above and the app's own checks are what limit a session.
 // Ordinary work in the user's folder needs no question; installs and system changes need a clear yes for that exact item.
-pub(crate) const WORK_RULES: &str = "Work rules (guidance for you): ordinary work inside the user's Vantage folder, such as reading, writing, converting files, running the kit's scripts and diagnosing a problem, needs no question. \
+pub(crate) const WORK_RULES: &str = "Work rules (guidance for you): ordinary work inside the user's Vantage folder, such as reading and writing files, running the kit's scripts and diagnosing a problem, needs no question. \
 Installing a package or program, or changing this computer in any other way, needs the user's clear yes for that exact item in this chat; a general request, a system-check button or an earlier chat is not that yes. \
 When the user asks you to fix something, diagnose first and report what is missing; install only after a separate clear yes. If the user declines an install, do not install it and say what it would take. \
 Never use sudo. Ask before deleting something the user made.";
+// What the shell can really do in a Vantage session, so the instructions say the same as the permission rules: only the kit's own chat scripts
+// (the names in the kit's script inventory), run as `python3 <folder>/--settings/scripts/<name>.py`. Chat and scheduled runs use this one text.
+pub(crate) fn shell_policy(sp: &str) -> String {
+    let names: Vec<String> = chat_scripts().iter().filter_map(|r| r.strip_prefix("--settings/scripts/").map(|n| n.to_string())).collect();
+    format!("Your shell is limited to the kit's own scripts: run one as `python3 {sp}<name>.py` (relative to your working folder), where <name> is one of: {}. \
+Nothing else runs in the shell: no other python, no pip or installs, no chained commands, no sudo. For anything else use your file tools (Read, Write, Edit, Glob, Grep); \
+when a step needs more than that, say so plainly and name what the user would have to do themselves.", names.join(", "))
+}
 // The one place that decides how Vantage starts Claude Code, for chat replies and for the scheduled Morning Report.
-pub(crate) fn cli_command(bin: &Path, work: &Path, root: &Path, note: &str, model: &str, extra_allowed: &[String]) -> Command {
+// Returns the command and the run's private files: keep the second value alive until the run has ended.
+pub(crate) fn cli_command(bin: &Path, work: &Path, root: &Path, note: &str, model: &str, extra_allowed: &[String]) -> Result<(Command, RunFiles), String> {
+    cli_command_in(&std::env::temp_dir(), bin, work, root, note, model, extra_allowed)
+}
+pub(crate) fn cli_command_in(base: &Path, bin: &Path, work: &Path, root: &Path, note: &str, model: &str, extra_allowed: &[String]) -> Result<(Command, RunFiles), String> {
+    let files = RunFiles::create_in(base)?;
     let present = present_kit_scripts(root);
     let scripts: Vec<String> = script_rules(&script_dir_hint(work, root), &present).into_iter()
         .chain(absolute_script_rules(root, &present)).collect();
@@ -391,28 +484,29 @@ pub(crate) fn cli_command(bin: &Path, work: &Path, root: &Path, note: &str, mode
         .arg("--strict-mcp-config")
         // Only the tools Vantage uses, and none of the user's own plugins and skills: together they halve what every
         // step of a reply has to carry (about 33k to 15k tokens measured).
-        .arg("--tools").args(TOOLS)
+        // One comma-separated value: several values after --tools stopped the launch in Claude Code 2.1.333 and later.
+        .arg("--tools").arg(TOOLS.join(","))
         // No settings source at all. The folder's project settings were a trust gap: a `.claude/settings.json` there ran a
         // SessionStart hook (probed), and a `settings.local.json` granted Bash. The agent comes in through --agents (agent_args),
         // CLAUDE.md through the note and the rules through --settings, so nothing from the folder's settings is loaded.
         .args(["--setting-sources", ""])
         .args(["--model", model]);
-    match run_file("settings", "json", &settings) { Some(f) => cmd.arg("--settings").arg(f), None => cmd.arg("--settings").arg(&settings) };
-    match run_file("note", "txt", &note) { Some(f) => cmd.arg("--append-system-prompt-file").arg(f), None => cmd.arg("--append-system-prompt").arg(&note) };
-    cmd
+    cmd.arg("--settings").arg(files.write("settings.json", &settings)?);
+    cmd.arg("--append-system-prompt-file").arg(files.write("note.txt", &note)?);
+    Ok((cmd, files))
 }
 
-// The agent (Raka, Sinta, …) for this run, as `--agents <json> --agent <name>`: its file from the work folder's .claude/agents, read here
-// and passed as text, because Claude Code would otherwise load the folder's settings and hooks to find it. Empty when the agent is not
+// The agent (Raka, Sinta, …) for this run, as `--agents <file> --agent <name>`: its file from the work folder's .claude/agents, read here
+// and passed as a run file, because Claude Code would otherwise load the folder's settings and hooks to find it. Empty when the agent is not
 // there or its name is not a plain word (then the run has no agent, and the caller says so).
-pub(crate) fn agent_args(work: &Path, name: &str) -> Vec<String> {
+pub(crate) fn agent_args(files: &RunFiles, work: &Path, name: &str) -> Result<Vec<String>, String> {
     let plain = !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
-    if !plain { return vec![]; }
-    let Ok(text) = fs::read_to_string(work.join(".claude").join("agents").join(format!("{name}.md"))) else { return vec![] };
-    let Some(def) = parse_agent(&text) else { return vec![] };
+    if !plain { return Ok(vec![]); }
+    let Ok(text) = fs::read_to_string(work.join(".claude").join("agents").join(format!("{name}.md"))) else { return Ok(vec![]) };
+    let Some(def) = parse_agent(&text) else { return Ok(vec![]) };
     let json = serde_json::json!({ name: def }).to_string();
-    let arg = run_file("agent", "json", &json).map(|f| f.to_string_lossy().to_string()).unwrap_or(json);
-    vec!["--agents".into(), arg, "--agent".into(), name.into()]
+    let file = files.write("agent.json", &json)?;
+    Ok(vec!["--agents".into(), file.to_string_lossy().to_string(), "--agent".into(), name.into()])
 }
 
 // An agent file: `---` frontmatter with `description:` and `tools:` lines, then the prompt. None when there is no prompt.
@@ -439,8 +533,9 @@ pub(crate) fn parse_agent(text: &str) -> Option<serde_json::Value> {
 // so the permission check never drifts from what the app really does.
 pub fn print_cli_args(work: &str, root: &str, agent: &str) {
     let note = format!("The kit scripts are in `{}`.", script_dir_hint(Path::new(work), Path::new(root)));
-    let mut c = cli_command(Path::new("claude"), Path::new(work), Path::new(root), &note, "haiku", &[]);
-    if !agent.is_empty() { c.args(agent_args(Path::new(work), agent)); }
+    let Ok((mut c, files)) = cli_command(Path::new("claude"), Path::new(work), Path::new(root), &note, "haiku", &[]) else { println!("[]"); return };
+    if !agent.is_empty() { match agent_args(&files, Path::new(work), agent) { Ok(a) => { c.args(a); } Err(_) => { println!("[]"); return; } } }
+    files.keep();
     let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().to_string()).collect();
     println!("{}", serde_json::to_string(&args).unwrap_or_default());
 }
@@ -461,12 +556,12 @@ pub fn nova_send(app: AppHandle, root: String, thread: String, session: String, 
     if runs.contains_key(&thread) { return Err("Still answering in this chat.".into()); }
     let facts = folder_facts(&root, &thread);
     let sp = script_dir_hint(&work_dir(&root), &root);
+    let policy = shell_policy(&sp);
     let mut note = format!(
         "You are talking to the user in a chat inside the Vantage desktop app (not claude.ai). The app has four chats in a corner dock, like a messenger, plus the user's own chats with Nova: \
 Nova (manager / assistant), Raka (profile), the Lamaran group (job search and applications) and Laras (interview practice). {facts} \
 Keep status.md up to date as the SOPs say, because later sessions rely on it. Keep chat \
-replies short (two or three sentences, six at most when it matters): results are files, so name the file instead of repeating its content. You have a full shell and can run python, convert files and chain commands for the user's work. The kit's scripts are in `{sp}` (relative to your working folder); \
-use one when it fits and write your own helper when none does. You may read files anywhere on this computer when the user points to them. Do the work instead of explaining why it cannot be done. \
+replies short (two or three sentences, six at most when it matters): results are files, so name the file instead of repeating its content. {policy} Use a kit script when one fits. You may read files anywhere on this computer when the user points to them. Do the work instead of explaining why it cannot be done. \
 {WORK_RULES} The user's facts live in ONE file, 01_user_documents/raw_facts_about_you.md: \
 when asked to check or change raw facts, open and edit that file, not the about-item files or the project folders in materials/."
     );
@@ -488,9 +583,10 @@ when asked to check or change raw facts, open and edit that file, not the about-
     keep_core_files_local(&root, std::time::Duration::from_secs(8));
     let work = work_dir(&root);
     crate::ensure_agents(&work, &root);
-    let mut cmd = cli_command(&bin, &work, &root, &note, &model, &extra_allowed);
+    version_gate(&bin)?;
+    let (mut cmd, files) = cli_command(&bin, &work, &root, &note, &model, &extra_allowed)?;
     if !agent.is_empty() {
-        cmd.args(agent_args(&work, &agent));
+        cmd.args(agent_args(&files, &work, &agent)?);
     }
     // How hard the model thinks (thinking is billed as output): low for plain conversation, default for real work.
     if chat_ok(&effort) {
@@ -507,12 +603,12 @@ when asked to check or change raw facts, open and edit that file, not the about-
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| start_error(&e))?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
-        stdin.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        if let Err(e) = stdin.write_all(text.as_bytes()) { let _ = child.kill(); let _ = child.wait(); return Err(e.to_string()); }
     }
-    let out = child.stdout.take().ok_or("No output from Claude Code.")?;
-    let mut err = child.stderr.take().ok_or("No output from Claude Code.")?;
+    let (Some(out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) else { let _ = child.kill(); let _ = child.wait(); return Err("No output from Claude Code.".into()) };
     runs.insert(thread.clone(), child);
     std::thread::spawn(move || {
+        let _files = files;   // the run's private files go when this thread ends: after a normal end and after a stop alike
         let errs = std::thread::spawn(move || { let mut s = String::new(); let _ = err.read_to_string(&mut s); s });
         for line in BufReader::new(out).lines().map_while(Result::ok) {
             if let Ok(ev) = serde_json::from_str::<serde_json::Value>(&line) {
@@ -901,7 +997,7 @@ mod status_tests {
         p
     }
     #[cfg(unix)]
-    const READY: &str = "case \"$1\" in --version) echo '2.1.0 (Claude Code)';; auth) echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"pro\"}';; esac";
+    const READY: &str = "case \"$1\" in --version) echo '2.1.314 (Claude Code)';; auth) echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"pro\"}';; esac";
 
     #[test]
     #[cfg(unix)]
@@ -910,6 +1006,43 @@ mod status_tests {
         let start = std::time::Instant::now();
         assert_eq!(bounded(&mut Command::new(p), Duration::from_millis(200)), Probe::Timeout);
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn versions_are_read_from_the_cli_answer() {
+        assert_eq!(parse_version("2.1.314 (Claude Code)"), Some((2, 1, 314)));
+        assert_eq!(parse_version("2.1.281\n"), Some((2, 1, 281)));
+        assert_eq!(parse_version("2.1.300-beta.1 (Claude Code)"), Some((2, 1, 300)));
+        assert_eq!(parse_version("oops"), None);
+        assert_eq!(parse_version(""), None);
+        assert!(parse_version("2.1.280").unwrap() < MIN_CLAUDE && parse_version("2.1.281").unwrap() >= MIN_CLAUDE && parse_version("3.0.0").unwrap() >= MIN_CLAUDE);
+        assert!(parse_version("2.2.0").unwrap() >= MIN_CLAUDE && parse_version("2.0.999").unwrap() < MIN_CLAUDE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_claude_says_update_required_before_the_sign_in_check() {
+        // The sign-in answer would be "signed in": the state must still be update_required, and no sign-in is asked for.
+        let body = "case \"$1\" in --version) echo '2.1.280 (Claude Code)';; auth) echo '{\"loggedIn\":true}';; esac";
+        let s = connection(Some(&script("old", body)), CHECK_LIMIT);
+        assert_eq!((s.state.as_str(), s.installed, s.logged_in), ("update_required", true, false));
+        assert!(s.detail.contains("must be updated") && s.detail.contains("2.1.281") && s.detail.contains("2.1.280"), "{}", s.detail);
+        let at_min = "case \"$1\" in --version) echo '2.1.281 (Claude Code)';; auth) echo '{\"loggedIn\":true}';; esac";
+        assert_eq!(connection(Some(&script("atmin", at_min)), CHECK_LIMIT).state, "ready");
+        // A version that cannot be read is not proof of an old one: the normal checks go on.
+        let odd = "case \"$1\" in --version) echo 'dev build';; auth) echo '{\"loggedIn\":true}';; esac";
+        assert_eq!(connection(Some(&script("odd", odd)), CHECK_LIMIT).state, "ready");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_chat_or_sinta_is_stopped_by_the_gate_for_an_old_claude_only() {
+        let old = script("gate_old", "case \"$1\" in --version) echo '2.1.200 (Claude Code)';; esac");
+        let err = version_gate(&old).unwrap_err();
+        assert!(err.starts_with("Claude Code must be updated"), "{err}");
+        assert!(version_gate(&script("gate_new", READY)).is_ok());
+        // A check that fails to run is left to the run itself.
+        assert!(version_gate(&script("gate_fail", "exit 3")).is_ok());
     }
 
     #[test]
@@ -922,14 +1055,14 @@ mod status_tests {
     #[test]
     fn a_signed_in_claude_is_ready_and_reports_its_version() {
         let s = connection(Some(&script("ready", READY)), CHECK_LIMIT);
-        assert_eq!((s.state.as_str(), s.installed, s.logged_in, s.version.as_str(), s.method.as_str()), ("ready", true, true, "2.1.0 (Claude Code)", "claude.ai"));
+        assert_eq!((s.state.as_str(), s.installed, s.logged_in, s.version.as_str(), s.method.as_str()), ("ready", true, true, "2.1.314 (Claude Code)", "claude.ai"));
         assert!(s.detail.is_empty());
     }
 
     #[cfg(unix)]
     #[test]
     fn a_claude_that_is_not_signed_in_says_so() {
-        let body = "case \"$1\" in --version) echo 2.1.0;; auth) echo '{\"loggedIn\":false}'; exit 1;; esac";
+        let body = "case \"$1\" in --version) echo 2.1.314;; auth) echo '{\"loggedIn\":false}'; exit 1;; esac";
         let s = connection(Some(&script("loggedout", body)), CHECK_LIMIT);
         assert_eq!((s.state.as_str(), s.installed, s.logged_in), ("not_logged_in", true, false));
     }
@@ -948,7 +1081,7 @@ mod status_tests {
     #[cfg(unix)]
     #[test]
     fn an_unreadable_answer_is_a_failed_check_not_a_sign_out() {
-        let body = "case \"$1\" in --version) echo 2.1.0;; auth) echo 'oops, not json';; esac";
+        let body = "case \"$1\" in --version) echo 2.1.314;; auth) echo 'oops, not json';; esac";
         let s = connection(Some(&script("garbage", body)), CHECK_LIMIT);
         assert_eq!((s.state.as_str(), s.logged_in), ("check_failed", false));
     }
@@ -956,7 +1089,7 @@ mod status_tests {
     #[cfg(unix)]
     #[test]
     fn a_check_that_hangs_is_stopped_and_reported_as_failed() {
-        let body = "case \"$1\" in --version) echo 2.1.0;; auth) exec sleep 30;; esac";
+        let body = "case \"$1\" in --version) echo 2.1.314;; auth) exec sleep 30;; esac";
         let t0 = std::time::Instant::now();
         let s = connection(Some(&script("hang", body)), Duration::from_secs(1));
         assert_eq!(s.state, "check_failed", "{s:?}");
@@ -1138,10 +1271,94 @@ mod tests {
     }
 
     fn cli_args_for(work: &str, root: &str, extra: &[String]) -> Vec<String> {
-        cli_command(Path::new("claude"), Path::new(work), Path::new(root), "note", "haiku", extra).get_args().map(|a| a.to_string_lossy().to_string()).collect()
+        kept(cli_command(Path::new("claude"), Path::new(work), Path::new(root), "note", "haiku", extra)).get_args().map(|a| a.to_string_lossy().to_string()).collect()
     }
+    fn rscratch(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("vh-runfiles-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn run_files_are_private_per_run_and_gone_when_the_run_ends() {
+        let base = rscratch("life");
+        let (a, b) = (RunFiles::create_in(&base).unwrap(), RunFiles::create_in(&base).unwrap());
+        assert_ne!(a.dir, b.dir, "two runs never share a folder");
+        let f = a.write("note.txt", "PRIVATE-NOTE").unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "PRIVATE-NOTE");
+        assert!(a.write("note.txt", "again").is_err(), "a file is never reused or overwritten");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&a.dir).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let dir = a.dir.clone();
+        drop(a);
+        assert!(!dir.exists() && b.dir.exists(), "only the finished run's files go");
+        drop(b);
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_command_keeps_the_note_the_rules_and_the_agent_off_its_line_and_cleans_up_after_a_failed_start() {
+        let base = rscratch("line");
+        let (cmd, files) = cli_command_in(&base, Path::new("claude"), Path::new("/w"), Path::new("/w"), "SECRET-USER-NOTE", "haiku", &[]).unwrap();
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        assert!(!args.iter().any(|a| a.contains("SECRET-USER-NOTE") || a.contains("\"permissions\"")), "no content on the command line: {args:?}");
+        assert!(args.iter().any(|a| a.starts_with(base.to_str().unwrap()) && a.ends_with("note.txt")));
+        assert!(fs::read_to_string(after(&args, "--append-system-prompt-file")[0].clone()).unwrap().contains("SECRET-USER-NOTE"));
+        // A start that fails drops the value: nothing stays behind.
+        drop((cmd, files));
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn without_a_usable_temp_folder_the_run_fails_with_a_storage_error_and_no_inline_fallback() {
+        let base = rscratch("blocked");
+        let not_a_folder = base.join("file");
+        fs::write(&not_a_folder, "x").unwrap();
+        let err = cli_command_in(&not_a_folder, Path::new("claude"), Path::new("/w"), Path::new("/w"), "SECRET-USER-NOTE", "haiku", &[]).unwrap_err();
+        assert_eq!(err, STORAGE_ERROR);
+        assert!(err.contains("disk space") && err.contains("permissions") && !err.contains(base.to_str().unwrap()), "{err}");
+        let gone = base.join("missing").join("deeper");
+        assert_eq!(RunFiles::create_in(&gone).unwrap_err(), STORAGE_ERROR);
+        // The folder exists but a file cannot be written into it (unix: a read-only run folder).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let files = RunFiles::create_in(&base).unwrap();
+            fs::set_permissions(&files.dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let r = files.write("settings.json", "{}");
+            fs::set_permissions(&files.dir, fs::Permissions::from_mode(0o700)).unwrap();
+            if fs::write(files.dir.join("probe"), "x").is_err() { /* running as a user the mode binds */ assert_eq!(r.unwrap_err(), STORAGE_ERROR); }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_sweep_removes_old_run_folders_and_the_old_shared_folder_only() {
+        let base = rscratch("sweep");
+        fs::create_dir_all(base.join("vantage-cli")).unwrap();
+        fs::write(base.join("vantage-cli").join("note-1.txt"), "old note").unwrap();
+        fs::create_dir_all(base.join("vantage-run-1-abc-0")).unwrap();
+        fs::create_dir_all(base.join("other-folder")).unwrap();
+        sweep_run_files(&base, Duration::from_secs(3600));
+        assert!(!base.join("vantage-cli").exists(), "the older shared folder goes");
+        assert!(base.join("vantage-run-1-abc-0").exists(), "a young run folder may belong to a live run");
+        assert!(base.join("other-folder").exists());
+        sweep_run_files(&base, Duration::ZERO);
+        assert!(!base.join("vantage-run-1-abc-0").exists() && base.join("other-folder").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // The command of a test that reads the run files afterwards: they are kept (a few small files in the temp folder).
+    fn kept(r: Result<(Command, RunFiles), String>) -> Command { let (c, f) = r.unwrap(); f.keep(); c }
     fn cli_args(extra: &[String]) -> Vec<String> { cli_args_for("/w", "/w", extra) }
-    // The permission rules of a run: they are in the settings file the command names (or inline when it could not be written).
+    // The permission rules of a run: they are in the settings file the command names .
     fn policy(args: &[String], key: &str) -> Vec<String> {
         let v = after(args, "--settings").first().cloned().unwrap_or_default();
         let text = fs::read_to_string(&v).unwrap_or(v);
@@ -1164,7 +1381,9 @@ mod tests {
         assert!(!allowed.iter().any(|r| r == "Bash"), "a bare Bash rule must never come back: {allowed:?}");
         assert!(policy(&args, "deny").contains(&"Bash(sudo *)".to_string()), "sudo stays refused");
         // Bash stays in the tool list so the model can ask; the allow list decides what runs.
-        assert!(after(&args, "--tools").contains(&"Bash".to_string()));
+        let tools = after(&args, "--tools");
+        assert_eq!(tools.len(), 1, "one comma-separated value (several values stop the launch in Claude Code 2.1.333+): {tools:?}");
+        assert!(tools[0].split(',').any(|t| t == "Bash"));
         assert_eq!(after(&args, "--permission-mode"), vec!["default".to_string()]);
         // No settings source at all: a project settings file ran a hook in the probe, so nothing from the folder's settings loads.
         assert_eq!(after(&args, "--setting-sources"), vec![String::new()], "no settings source may be loaded from the folder");
@@ -1265,8 +1484,8 @@ mod tests {
         fs::write(pkg.join("CLAUDE.md"), "x".repeat(8000)).unwrap();
         fs::create_dir_all(pkg.join(".claude/agents")).unwrap();
         fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../kit/.claude/agents/sinta.md"), pkg.join(".claude/agents/sinta.md")).unwrap();
-        let mut cmd = cli_command(Path::new("claude"), &pkg, &root, &"n".repeat(3000), "sonnet", &[]);
-        cmd.args(agent_args(&pkg, "sinta"));
+        let (mut cmd, files) = cli_command(Path::new("claude"), &pkg, &root, &"n".repeat(3000), "sonnet", &[]).unwrap();
+        cmd.args(agent_args(&files, &pkg, "sinta").unwrap());
         let line: usize = cmd.get_args().map(|a| a.to_string_lossy().len() + 3).sum();
         assert!(line < 8000, "command line is {line} characters");
         // The rules are still all there, in the settings file.
@@ -1287,7 +1506,7 @@ mod tests {
         let pkg = std::env::temp_dir().join(format!("vh-nova-badname-{}", std::process::id()));
         let root = pkg.join("Helmi (Mu) 1");
         fs::create_dir_all(&root).unwrap();
-        let cmd = cli_command(Path::new("claude"), &pkg, &root, "note", "haiku", &[]);
+        let cmd = kept(cli_command(Path::new("claude"), &pkg, &root, "note", "haiku", &[]));
         let all: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
         let note = all.iter().position(|a| a == "--append-system-prompt-file").map(|i| fs::read_to_string(&all[i + 1]).unwrap()).unwrap();
         assert!(note.contains("rename the folder"), "{note}");
@@ -1343,7 +1562,8 @@ mod tests {
         // The folder's own settings file (hooks, permissions) is written, and must not be loaded: no setting source is given.
         fs::write(work.join(".claude").join("settings.json"), r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo x"}]}]}}"#).unwrap();
         fs::write(work.join("CLAUDE.md"), "MARKER-CLAUDE-MD").unwrap();
-        let args = agent_args(&work, "sinta");
+        let files = RunFiles::create_in(&std::env::temp_dir()).unwrap();
+        let args = agent_args(&files, &work, "sinta").unwrap();
         assert_eq!(args.len(), 4, "{args:?}");
         assert_eq!(args[0], "--agents");
         assert_eq!(args[2..], ["--agent".to_string(), "sinta".to_string()]);
@@ -1352,10 +1572,10 @@ mod tests {
         assert!(json["sinta"]["description"].as_str().is_some_and(|d| !d.is_empty()));
         assert!(json["sinta"]["tools"].as_array().is_some_and(|t| !t.is_empty()));
         // Only plain agent names are read from the folder; a path-like name gets no agent.
-        for bad in ["../sinta", "Sinta", "sinta/../raka", ""] { assert!(agent_args(&work, bad).is_empty(), "{bad}"); }
-        assert!(agent_args(&work, "missing").is_empty());
+        for bad in ["../sinta", "Sinta", "sinta/../raka", ""] { assert!(agent_args(&files, &work, bad).unwrap().is_empty(), "{bad}"); }
+        assert!(agent_args(&files, &work, "missing").unwrap().is_empty());
         // The run's command: no settings source, the folder's CLAUDE.md inside the instructions.
-        let cmd = cli_command(Path::new("claude"), &work, &work, "the app's note", "haiku", &[]);
+        let cmd = kept(cli_command(Path::new("claude"), &work, &work, "the app's note", "haiku", &[]));
         let all: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
         let sources = all.iter().position(|a| a == "--setting-sources").map(|i| all[i + 1].clone());
         assert_eq!(sources.as_deref(), Some(""));
