@@ -6,6 +6,9 @@ pakai: python3 doctor.py [<folder-user>]      -> {"checks":[{"id","label","ok","
 Replaces the manual "install tools" steps of the old first_run: the app shows this as a checklist, and a failed row
 offers one button ("Fix with Nova") that asks Nova to install exactly that item.
 """
+import os  # noqa: E402
+import sys  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves the script folder off sys.path; siblings live here
 import _utf8  # noqa: F401  (output is UTF-8 on Windows too)
 import importlib.util
 import json

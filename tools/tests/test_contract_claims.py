@@ -11,7 +11,10 @@ import glob
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -229,16 +232,36 @@ class RefusalFallbacks(unittest.TestCase):
                 self.assertIn("tabel_arah.md", text)
 
 
+class ChatScriptsImportIsolated(unittest.TestCase):
+    """Chat scripts must find their own sibling modules under `python -I` (isolated mode leaves the script folder off
+    sys.path, and the app may run them that way). Missing third-party packages (docx, openpyxl) are an install question
+    and are not checked here."""
+
+    def test_chat_scripts_find_their_sibling_modules_under_isolated_mode(self):
+        with open(ScriptInventory.INV, encoding="utf-8") as f:
+            chat = [e for e in json.load(f)["skrip"] if e["kelas"] == "chat"]
+        own = {os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(SCRIPTS, "*.py"))}
+        own.add("build_tracker")
+        with tempfile.TemporaryDirectory() as tmp:
+            user = os.path.join(tmp, "dummy_user")  # the sample user: a copy of the template
+            shutil.copytree(TEMPLATE, user)
+            for e in chat:
+                r = subprocess.run([sys.executable, "-I", f"./{e['lokasi']}/{e['nama']}", "--help"], cwd=user,
+                                   capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+                for m in re.finditer(r"No module named '(\w+)'", r.stderr):
+                    with self.subTest(script=e["nama"]):
+                        self.assertNotIn(m.group(1), own,
+                                         f"{e['nama']} cannot import its own module {m.group(1)} under python -I")
+
+
 class PythonCallsMatchInventory(unittest.TestCase):
     """Every python call in kit markdown is one the app's shell rule accepts (script_inventory.json: ./<lokasi>/<nama>, no
     flag before the path), or one of the known refusals below. The test fails on any new call that is neither."""
 
     CALL = re.compile(r"\bpython3?\s+((?:-\w\s+)*)(\S+)")
     # Known calls the app refuses by design. Each one needs an owner decision; the test also fails when one disappears.
-    KNOWN_REFUSED = {
-        "./--settings/scripts/apply_update.py": "sop/update.md step 2: app-run update, the agent has no shell for --apply",
-        "./--settings/scripts/backup_user.py": "sop/privasi_backup.md: the same command as the Export account button, offered to the user",
-    }
+    # Empty: no SOP calls a dev script any more. Add an entry only with an owner decision.
+    KNOWN_REFUSED = {}
 
     @classmethod
     def setUpClass(cls):

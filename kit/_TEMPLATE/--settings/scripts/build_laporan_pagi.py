@@ -15,6 +15,9 @@ tidak ada file yang ditulis. Kalau Chrome/Edge tidak ada, PDF tidak dibuat; HTML
 Inbox tetap jadi.
 """
 
+import os  # noqa: E402
+import sys  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves the script folder off sys.path; siblings live here
 import _utf8  # noqa: F401  (output is UTF-8 on Windows too)
 import html
 import json

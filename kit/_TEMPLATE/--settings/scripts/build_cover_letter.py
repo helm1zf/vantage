@@ -25,6 +25,9 @@ Aturan isi ada di sop/aturan_isi.md. Yang khusus cover letter:
   - Tanggal mulai dan durasi ditulis eksplisit kalau JD memintanya
 """
 
+import os  # noqa: E402
+import sys  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves the script folder off sys.path; siblings live here
 import _utf8  # noqa: F401  (output is UTF-8 on Windows too)
 import html
 import json

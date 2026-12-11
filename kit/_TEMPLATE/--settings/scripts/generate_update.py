@@ -5,6 +5,9 @@
 Run from --settings/ whenever a system file changes:  python3 scripts/generate_update.py
 The app (or Nova, one command) then applies updates with scripts/apply_update.py: compare hashes, back up, replace.
 """
+import os  # noqa: E402
+import sys  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves the script folder off sys.path; siblings live here
 import _utf8  # noqa: F401  (output is UTF-8 on Windows too)
 import hashlib
 import json

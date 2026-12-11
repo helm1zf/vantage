@@ -29,6 +29,9 @@ mahal kalau tiap halaman dibaca penuh. Nova cukup membaca halaman yang statusnya
 JUDUL? atau CEK MANUAL. Exit code 0 = semua OK.
 """
 
+import os  # noqa: E402
+import sys  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves the script folder off sys.path; siblings live here
 import _utf8  # noqa: F401  (output is UTF-8 on Windows too)
 import argparse
 import json

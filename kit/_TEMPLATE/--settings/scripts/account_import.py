@@ -14,6 +14,9 @@ Rules: nothing is overwritten. An identical file is skipped. A different file is
 Prints JSON. Packages without vantage_export.json (older backups) are accepted: the list is made from the zip itself. A package that is not an account at all
 (an old Vantage folder, loose folders) prints {"kind": "legacy"}: use import_old.py for that.
 """
+import os  # noqa: E402
+import sys  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves the script folder off sys.path; siblings live here
 import _utf8  # noqa: F401  (output is UTF-8 on Windows too)
 import datetime
 import hashlib

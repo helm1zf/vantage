@@ -26,7 +26,7 @@ ada dua data yang bentrok dan tidak jelas mana yang dipakai, atau satu langkah a
 ## 3. Periksa dan catat versi
 
 1. `python3 ./--settings/scripts/verify_consistency.py`; ada yang bermasalah → bereskan dulu.
-2. `python3 ./--settings/scripts/apply_update.py --source "<folder kit dari pesan>" --user "<folder user dari pesan>" --stamp` menulis versi ke `.vantage_version`.
+2. Versi tercatat lewat tombol **Update**, bukan lewat skrip. Kalau verifikasi masih menunjukkan versi lama, bilang ke user: tekan tombol **Update** di kanan atas sekali lagi. Kamu tidak menjalankan skripnya.
 3. Lapor 2–4 baris bahasa awam: apa yang berubah dan bahwa data, CV, dan gaya ngobrol tidak diubah.
 
 **Yang TIDAK PERNAH ditimpa** (skrip tidak menyentuhnya karena tidak ada di manifest): `CLAUDE.md` milik user, `raw_facts_about_you.md`,

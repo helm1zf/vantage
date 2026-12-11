@@ -8,6 +8,9 @@ pakai: python3 answer_report.py skip <perusahaan> <posisi> <link, or "" > <folde
 entries). A skipped posting does not come back in later reports (sop/laporan_pagi.md). `list` prints the skipped ones as "perusahaan|posisi", lower case.
 Prints one JSON line. The file is written in one step.
 """
+import os  # noqa: E402
+import sys  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python -I leaves the script folder off sys.path; siblings live here
 import _utf8  # noqa: F401  (output is UTF-8 on Windows too)
 import datetime
 import json

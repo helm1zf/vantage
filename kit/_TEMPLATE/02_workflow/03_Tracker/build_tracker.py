@@ -25,7 +25,11 @@ import os
 import sys
 from datetime import date, datetime
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "--settings", "scripts"))
+_HERE = os.path.dirname(os.path.abspath(__file__))
+# A plain run puts this folder first on sys.path: drop it so a file here cannot shadow a module.
+sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != _HERE]
+# lib_schema lives in --settings/scripts (python -I does not add either folder).
+sys.path.insert(0, os.path.join(_HERE, "..", "..", "--settings", "scripts"))
 import lib_schema  # noqa: E402
 
 from openpyxl import Workbook

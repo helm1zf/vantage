@@ -19,7 +19,7 @@ plan = json.loads(subprocess.run([sys.executable, script, "--source", src, "--us
 plan2 = json.loads(subprocess.run([sys.executable, script, "--source", src, "--user", user], capture_output=True, text=True).stdout)
 titles = [m["title"] for m in plan2["pending_migrations"]]
 msg = ('The app has just updated my Vantage system files (a backup is in %s). Please go through the data migrations since version 0.8.8 in --settings/docs/riwayat_migrasi.md: %s. '
-       'Follow sop/update.md section 2, and do only those whose detection matches my folder. Then run verify_consistency.py and, when everything is fine, write the version down with apply_update.py --source "%s" --user "%s" --stamp.') % (plan.get("backup", ""), "; ".join(titles), src, user)
+       'Follow sop/update.md section 2, and do only those whose detection matches my folder. Then run verify_consistency.py and, when everything is fine, say so; the app records the version when the user presses Update.') % (plan.get("backup", ""), "; ".join(titles))
 args = json.loads(subprocess.run([APP, "--print-cli-args", pkg, user], capture_output=True, text=True).stdout)
 env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "ANTHROPIC_"))}
 r = subprocess.run([CLAUDE, *args, "--max-budget-usd", "1.5"], input=msg, capture_output=True, text=True, cwd=pkg, env=env, timeout=600)
