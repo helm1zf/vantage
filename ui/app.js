@@ -1128,10 +1128,17 @@ function reportV2(rep, d){
 const repsOf = (d) => d.reports && d.reports.length ? d.reports : d.report_text ? [{date:d.report_date, text:d.report_text}] : [];
 // ---- Daily schedule: a real task of the operating system (launchd on macOS, Task Scheduler on Windows), set up by the app (sched.rs).
 // It runs at the chosen time even when Vantage is closed. The page only shows its state and changes it; it keeps no timer of its own.
-let SCHED = null;
-async function loadSched(){
+let SCHED = null, SCHED_READ = null;
+// One status read at a time: a watcher tick and a "Check again" click share the request that is already in flight.
+function loadSched(){
+  if (SCHED_READ) return SCHED_READ;
+  SCHED_READ = readSched().finally(() => { SCHED_READ = null; });
+  return SCHED_READ;
+}
+async function readSched(){
   if (!invoke || !folder){ SCHED = null; return drawSched(); }
   try { SCHED = await invoke("sched_status", {root: folder}); } catch (e) { SCHED = {supported:true, unreadable:true}; }
+  if (SCHED && SCHED.running && SCHED_RUN.started) SCHED_RUN.seen = true;   // the backend has confirmed the run holds the lock
   drawSched();
   if (SCHED_RUN.started && !SCHED_WATCH) watchSched();   // back on the page while a retry waits: keep following it
 }
@@ -1191,37 +1198,49 @@ async function schedSet(on, time){
 // A failed run: "Try again" starts the scheduler's run again in the background (sched_run_now). The run writes its result to the state file,
 // which the page reads with sched_status. If the retry cannot start, the old failure stays on the card with the new reason. Nothing here opens the chat.
 // busy: the request is going; started: the run began and the card waits for its new result; reason/retry: a retry that could not start.
-const SCHED_RUN_IDLE = () => ({busy: false, started: false, from: 0, reason: "", retry: false});
-let SCHED_RUN = SCHED_RUN_IDLE(), SCHED_WATCH = null, SCHED_WATCH_TICKS = 0;
+// seen: the backend has reported the run (running). unconfirmed: no run was reported within SCHED_CONFIRM_MS and no result came; the card says so and offers Check again.
+const SCHED_RUN_IDLE = () => ({busy: false, started: false, at: 0, from: 0, seen: false, unconfirmed: false, reason: "", retry: false});
+const SCHED_CONFIRM_MS = 3 * 60 * 1000;   // a run that really started holds the lock within seconds (sched_run_now waits for it)
+let SCHED_RUN = SCHED_RUN_IDLE(), SCHED_WATCH = null;
 async function schedRunNow(){
   if (SCHED_RUN.busy || SCHED_RUN.started || (SCHED && SCHED.running)) return;   // a second click while a request or a run is going does nothing
   SCHED_RUN = {...SCHED_RUN_IDLE(), busy: true}; drawSched();
   let r = null;
   try { r = await invoke("sched_run_now", {root: folder}); } catch (e) { r = null; }   // an older app has no such command: the retry reports that it could not start
   if (r && r.started){
-    SCHED_RUN = {...SCHED_RUN_IDLE(), started: true, from: SCHED ? SCHED.last_end || 0 : 0};
+    SCHED_RUN = {...SCHED_RUN_IDLE(), started: true, at: Date.now(), from: SCHED ? SCHED.last_end || 0 : 0};
     watchSched(); return loadSched();
   }
   SCHED_RUN = {...SCHED_RUN_IDLE(), reason: [ft("The retry could not start.", "Der erneute Versuch konnte nicht starten.", "Percobaan ulang tidak bisa dimulai."), r && r.reason ? String(r.reason) : ""].filter(Boolean).join(" "), retry: !r || r.can_retry !== false};
   drawSched();
 }
-// While a started retry is on the open report page, sched_status is read every 5 seconds, at most 60 times. It stops when the page is left,
-// when the new result has arrived (schedRunNote clears SCHED_RUN.started then), or after 5 minutes. Nothing is shown as a success before that.
+// While a started retry is on the open report page, sched_status is read every 5 seconds. There is no fixed cap: the backend can take
+// longer than any page wait (it may retry the run), and it holds the run lock the whole time, which `running` reports.
+// It stops when the page is left, when the new result has arrived (schedRunNote clears SCHED_RUN.started), or when the backend never confirms the run.
 function watchSched(){
-  clearInterval(SCHED_WATCH); SCHED_WATCH_TICKS = 0;
-  SCHED_WATCH = setInterval(async () => {
-    const leave = state.view !== "laporan" || !$("lpSched");
-    if (leave || !SCHED_RUN.started || ++SCHED_WATCH_TICKS > 60){ clearInterval(SCHED_WATCH); SCHED_WATCH = null; return; }
-    await loadSched();
+  stopWatch();
+  SCHED_WATCH = setInterval(() => {
+    if (state.view !== "laporan" || !$("lpSched") || !SCHED_RUN.started){ stopWatch(); return; }
+    if (!SCHED_RUN.seen && !(SCHED && SCHED.running) && Date.now() - SCHED_RUN.at > SCHED_CONFIRM_MS){
+      SCHED_RUN.unconfirmed = true; stopWatch(); drawSched(); return;
+    }
+    loadSched();   // one request at a time (loadSched shares the request in flight)
   }, 5000);
+}
+function stopWatch(){ clearInterval(SCHED_WATCH); SCHED_WATCH = null; }
+// "Check again" for a retry the backend has not confirmed: the window of waiting starts again, and the status is read now.
+function schedRecheck(){
+  if (SCHED_RUN.started){ SCHED_RUN.unconfirmed = false; SCHED_RUN.at = Date.now(); }
+  return loadSched();
 }
 // The note under the card: progress while the request or the run is going; a retry that could not start shows its reason and the old failure stays above it.
 // A finished run (new last_end) clears the started state, so the card shows the real new status.
 function schedRunNote(){
   if (SCHED && SCHED.running) return `<div class="muted">${ft("A run is going on now. Try again when it has finished.", "Ein Lauf läuft gerade. Versuch es erneut, wenn er fertig ist.", "Ada laporan yang sedang berjalan. Coba lagi setelah selesai.")}</div>`;
   if (SCHED_RUN.busy) return `<div class="muted">${ft("Starting the retry…", "Der erneute Versuch startet…", "Percobaan ulang sedang dimulai…")}</div>`;
-  if (SCHED_RUN.started && SCHED && (SCHED.last_end || 0) !== SCHED_RUN.from){ SCHED_RUN = SCHED_RUN_IDLE(); clearInterval(SCHED_WATCH); SCHED_WATCH = null; }
-  if (SCHED_RUN.started) return `<div class="muted">${ft("The retry is running in the background. The result shows here when it is ready.", "Der erneute Versuch läuft im Hintergrund. Das Ergebnis erscheint hier, sobald es fertig ist.", "Percobaan ulang berjalan di latar belakang. Hasilnya muncul di sini begitu selesai.")}</div>`;
+  if (SCHED_RUN.started && SCHED && (SCHED.last_end || 0) !== SCHED_RUN.from){ SCHED_RUN = SCHED_RUN_IDLE(); stopWatch(); }
+  if (SCHED_RUN.started && SCHED_RUN.unconfirmed) return `<div class="warn-t">${ft("Vantage has not confirmed the retry, so no result is shown yet. Check again to read the latest status.", "Vantage hat den erneuten Versuch noch nicht bestätigt, daher wird noch kein Ergebnis angezeigt. Prüfe erneut den aktuellen Stand.", "Vantage belum mengonfirmasi percobaan ulang, jadi belum ada hasil yang ditampilkan. Periksa lagi untuk melihat status terbaru.")} <button class="btn" data-act="sched-retry">${ft("Check again", "Erneut prüfen", "Periksa lagi")}</button></div>`;
+  if (SCHED_RUN.started) return `<div class="muted">${ft("The retry has started. Waiting for Vantage to confirm the run. The result shows here when it is ready.", "Der erneute Versuch wurde gestartet. Warte auf Bestätigung durch Vantage. Das Ergebnis erscheint hier, sobald es fertig ist.", "Percobaan ulang sudah dimulai. Menunggu konfirmasi dari Vantage. Hasilnya muncul di sini begitu selesai.")}</div>`;
   return SCHED_RUN.reason ? `<div class="warn-t">${esc(SCHED_RUN.reason)}</div>` : "";
 }
 function laporanPage(d){
@@ -2005,7 +2024,7 @@ $("view").onclick = (e) => {
   // Try again for a failed run starts the scheduler's run again (sched_run_now). Try again for a refused registration sets the task again (sched_set). Neither opens a chat.
   if (e.target.closest('#lpSched [data-act="retry"]')) return schedRunNow();
   if (e.target.closest('#lpSched [data-act="sched-on"]')) return schedSet(true, SCHED_TIME || ($("schT") || {}).value || "07:00");
-  if (e.target.closest('#lpSched [data-act="sched-retry"]')) return loadSched();
+  if (e.target.closest('#lpSched [data-act="sched-retry"]')) return schedRecheck();
   if (e.target.closest("#btnLpRun")) return runReport();
   if (e.target.closest("#btnLpCancel")) return lpStop();
   if (e.target.closest("#btnLpSignIn")){
