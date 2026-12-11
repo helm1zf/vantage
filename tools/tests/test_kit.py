@@ -626,5 +626,62 @@ class FolderAndHandoffRules(unittest.TestCase):
         t = self.read("--settings", "agents", "nova.md")
         self.assertIn("path profil aktif dari aplikasi, persis apa adanya", t)
 
+
+class ReportDates(unittest.TestCase):
+    """check_report.py refuses a top-level tanggal that is not a real calendar date, is in the future, or differs from
+    the report's folder. Its output contract stays: `OK` and exit 0 on success, `GAGAL: ...` and exit 1 otherwise."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, SCRIPTS)
+        import check_report, run_smoke_test
+        cls.report, cls.sample = check_report, run_smoke_test.SAMPLE_LAPORAN
+
+    def lap(self, **over):
+        return dict(self.sample, **over)
+
+    def test_a_calendar_impossible_date_is_refused(self):
+        for bad in ("1999-13-45", "2026-02-30"):
+            with self.subTest(tanggal=bad):
+                errs = self.report.validate(self.lap(tanggal=bad))
+                self.assertTrue(any("bukan tanggal kalender" in e for e in errs), errs)
+        for bad in ("2026-1-1", "not-a-date"):   # wrong shape: the structure check refuses these first
+            with self.subTest(tanggal=bad):
+                errs = self.report.validate(self.lap(tanggal=bad))
+                self.assertTrue(any("tanggal" in e for e in errs), errs)
+
+    def test_a_future_date_is_refused_and_today_is_allowed(self):
+        from datetime import date, timedelta
+        tomorrow = (date.today() + timedelta(days=1)).isoformat()
+        errs = self.report.validate(self.lap(tanggal=tomorrow))
+        self.assertTrue(any("di masa depan" in e for e in errs), errs)
+        self.assertEqual(self.report.validate(self.lap(tanggal=date.today().isoformat())), [])
+
+    def test_a_date_different_from_the_folder_is_refused(self):
+        errs = self.report.validate(self.lap(), folder="2026-01-02")
+        self.assertTrue(any("tidak sama dengan nama folder" in e for e in errs), errs)
+        self.assertEqual(self.report.validate(self.lap(), folder=self.sample["tanggal"]), [])
+
+    def test_a_folder_that_is_not_a_date_is_not_checked(self):
+        self.assertEqual(self.report.validate(self.lap(), folder="uji"), [])
+
+    def test_the_cli_still_prints_ok_or_gagal_with_the_same_exit_codes(self):
+        import json as _json
+        base = tempfile.mkdtemp(prefix="vantage_date_"); self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        def run_on(tanggal, folder):
+            day = os.path.join(base, "02_workflow", "Laporan_Pagi", folder); os.makedirs(day, exist_ok=True)
+            path = os.path.join(day, "x_Laporan_Pagi.json")
+            with open(path, "w", encoding="utf-8") as f:
+                _json.dump(self.lap(tanggal=tanggal), f, ensure_ascii=False)
+            return subprocess.run([sys.executable, os.path.join(SCRIPTS, "check_report.py"), path], capture_output=True)
+        ok = run_on("2026-01-01", "2026-01-01")
+        self.assertEqual((ok.returncode, ok.stdout.decode("utf-8").strip()), (0, "OK"))
+        bad = run_on("1999-13-45", "1999-13-45")
+        self.assertEqual(bad.returncode, 1)
+        self.assertTrue(bad.stdout.decode("utf-8").startswith("GAGAL: "), bad.stdout)
+        mismatch = run_on("2026-01-01", "2026-01-02")
+        self.assertEqual(mismatch.returncode, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -89,6 +89,23 @@ def _date(s):
         return None
 
 
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def date_errors(data, folder=None):
+    """Tanggal laporan harus tanggal kalender yang ada (bukan 2026-13-45), tidak di masa depan, dan sama dengan
+    nama folder laporan (02_workflow/Laporan_Pagi/YYYY-MM-DD/). `folder` kosong atau bukan YYYY-MM-DD: tidak dicek."""
+    s = str(data.get("tanggal", ""))
+    if not _ISO_DATE.fullmatch(s) or _date(s) is None:
+        return [f"tanggal '{s}' bukan tanggal kalender yang valid (YYYY-MM-DD)"]
+    errors = []
+    if _date(s) > date.today():
+        errors.append(f"tanggal {s} di masa depan")
+    if folder and _ISO_DATE.fullmatch(folder) and folder != s:
+        errors.append(f"tanggal {s} tidak sama dengan nama folder laporan ({folder})")
+    return errors
+
+
 def _placeholders(data):
     body = json.dumps({k: v for k, v in data.items() if not k.startswith("_")}, ensure_ascii=False)
     return re.findall(r"<(?:TAILOR|[a-z_ ]{3,}[^>]*)>", body)
@@ -101,14 +118,15 @@ def find_applications(json_path):
     return p if os.path.isfile(p) else None
 
 
-def validate(data, apps=None, settings=None):
+def validate(data, apps=None, settings=None, folder=None):
     """`settings` = isi search_settings.json user (kalau ada): dipakai untuk memastikan laporan
-    hanya mengizinkan agregator kalau user memang menyalakannya."""
+    hanya mengizinkan agregator kalau user memang menyalakannya. `folder` = nama folder laporan (YYYY-MM-DD)."""
     errors = lib_schema.validate_report(data)
     if errors:
         return errors  # struktur dulu; cek isi butuh struktur yang benar
+    errors += date_errors(data, folder)
     if data.get("dikonversi_dari_lama") is True:
-        return validate_legacy(data)
+        return errors + validate_legacy(data)
     hari = _date(data["tanggal"])
     ambang, hampir = data["ambang_skor"], data["ambang_hampir"]
     if not isinstance(ambang, int) or not AMBANG_MIN <= ambang <= AMBANG_MAX:
@@ -227,7 +245,8 @@ def main(argv):
             settings = json.load(open(sp, encoding="utf-8")) if sp else {}   # no settings file = job boards not allowed
         except ValueError:
             settings = {}
-        errors = validate(data, apps, settings if isinstance(settings, dict) else {})
+        folder = os.path.basename(os.path.dirname(os.path.abspath(argv[1])))
+        errors = validate(data, apps, settings if isinstance(settings, dict) else {}, folder)
     else:
         print(__doc__)
         return 2
