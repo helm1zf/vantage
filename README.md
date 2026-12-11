@@ -103,7 +103,7 @@ Your materials, applications and reports are never overwritten. *What's new* lis
 
 - All data stays in your Vantage folder on your computer.
 - The app itself writes your settings, Inbox copies and tracker changes (moving, adding or removing an application) and creates exports; every change it makes to the tracker is logged in `app_changes.log`.
-- The agents work in your Vantage folder and run on your own Claude Code with a full shell: they can run Python, install the packages a script needs and read a file elsewhere on your computer when you point to it. They do not ask for approval per command. `sudo` is refused, and they are told to ask before deleting anything you made. This is a deliberate trade: earlier versions allowed almost nothing and the agents kept refusing ordinary work. If you would rather review each command, use Claude Code directly in the folder instead of the app.
+- The agents work in your Vantage folder and run on your own Claude Code. Their shell is limited to the kit's own scripts (the list in `--settings/scripts/script_inventory.json`); `sudo`, installs, other Python and chained commands are refused. They can read and write files with their file tools, and read a file elsewhere on your computer when you point to it. They are told to ask before deleting anything you made. Each run keeps its instructions in a private temporary folder that is removed when the run ends. Vantage needs Claude Code 2.1.281 or newer and says so when yours is older.
 - Nothing is sent anywhere except your requests to Claude, the web pages the agents open for a search, and update checks on GitHub.
 
 ## Development

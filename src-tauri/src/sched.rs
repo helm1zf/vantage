@@ -20,10 +20,10 @@ const TASK: &str = "VantageMorningReport";
 const PROMPT: &str = "Run the Morning Report now with my search settings (--usersettings/search_settings.json), following sop/laporan_pagi.md.";
 fn note(work: &Path, root: &Path) -> String {
     let profile = root.display();
-    let scripts = crate::nova::script_dir_hint(work, root);
+    let policy = crate::nova::shell_policy(&crate::nova::script_dir_hint(work, root));
     format!("You are running unattended: the daily scheduled Morning Report of the Vantage desktop app. Nobody is reading this chat. \
 Do the whole Morning Report (search, check the fit, write the report files) as the SOP says, then stop. If something is missing, write what you could not do into the report instead of asking a question. \
-The user's Vantage folder is exactly `{profile}`; use this full path. You have a full shell and can run python and chain commands for the report's work. The kit's scripts are in `{scripts}` (relative to your working folder). \
+The user's Vantage folder is exactly `{profile}`; use this full path. {policy} \
 Unattended, never install a package or program and never change this computer: if a script needs something that is missing, write that into the report and stop. Never use sudo and never delete the user's files.")
 }
 const ATTEMPTS: u32 = 3;
@@ -374,17 +374,20 @@ fn notify(text: &str) {
 }
 
 // One attempt: Sinta runs the whole report. Returns the result and the tools Claude Code was not allowed to use (names only).
-fn attempt(root: &Path) -> (Result<(), String>, Vec<String>) {
+fn attempt(root: &Path, redo: bool) -> (Result<(), String>, Vec<String>) {
     let Some(bin) = crate::nova::find_claude() else { return (Err("Claude Code is not installed.".into()), vec![]) };
     let work = crate::nova::work_dir(root);
     crate::ensure_agents(&work, root);
-    let mut cmd = crate::nova::cli_command(&bin, &work, root, &note(&work, root), "sonnet", &[]);
-    cmd.args(crate::nova::agent_args(&work, "sinta")).args(["--max-budget-usd", "8.00"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Err(e) = crate::nova::version_gate(&bin) { return (Err(e), vec![]); }
+    // The run's private files live until this function ends: after the run, after a timeout and after a failed start.
+    let (mut cmd, _files) = match crate::nova::cli_command(&bin, &work, root, &note(&work, root), "sonnet", &[]) { Ok(x) => x, Err(e) => return (Err(e), vec![]) };
+    match crate::nova::agent_args(&_files, &work, "sinta") { Ok(a) => { cmd.args(a); } Err(e) => return (Err(e), vec![]) }
+    cmd.args(["--max-budget-usd", "8.00"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => return (Err(crate::nova::start_error(&e)), vec![]) };
     if let Some(mut si) = child.stdin.take() { use std::io::Write; let _ = si.write_all(PROMPT.as_bytes()); }
     let (out, mut err) = match (child.stdout.take(), child.stderr.take()) {
         (Some(o), Some(e)) => (o, e),
-        _ => return (Err("No output from Claude Code.".into()), vec![]),
+        _ => { let _ = child.kill(); let _ = child.wait(); return (Err("No output from Claude Code.".into()), vec![]) }
     };
     let errs = std::thread::spawn(move || { let mut s = String::new(); let _ = std::io::Read::read_to_string(&mut err, &mut s); s });
     // The same parser the tests run on fixture streams: the last result line decides the error and lists the refused tools.
@@ -403,10 +406,14 @@ fn attempt(root: &Path) -> (Result<(), String>, Vec<String>) {
     let end = reader.join().unwrap_or_default();
     let _ = errs.join();
     if too_long { return (Err("The search took longer than 45 minutes and was stopped.".into()), end.denied); }
-    if report_exists_on(root, Local::now().date_naive()) { return (Ok(()), end.denied); }
+    // A redo must prove itself: the report already on disk is the old, incomplete one.
+    let clean = run_counts(redo, code, &end.error);
+    if clean && report_exists_on(root, Local::now().date_naive()) { return (Ok(()), end.denied); }
     let err = match wait_error { Some(e) => e, None => friendly_error(&end.error, code) };
     (Err(err), end.denied)
 }
+// Whether the run itself may decide the outcome. A redo (an incomplete report of today already exists) must end cleanly on its own.
+fn run_counts(redo: bool, code: Option<i32>, error: &str) -> bool { !redo || (code == Some(0) && error.is_empty()) }
 // The plain reason for a failed run. Never echoes Claude Code's own text (it can hold a command or a path): only known causes get a sentence.
 pub fn friendly_error(text: &str, code: Option<i32>) -> String {
     let l = text.to_lowercase();
@@ -457,26 +464,46 @@ fn preflight() -> Result<(), String> {
         "ready" | "check_failed" => Ok(()),   // a failed check is left to the run's own retries
         "missing" => Err("Claude Code is not installed.".into()),
         "not_logged_in" => Err("Claude Code is not logged in.".into()),
+        "update_required" => Err(s.detail),
         _ => Err(s.detail),
     }
 }
 
+// Today's report counts as finished work only when the last run of today did not leave work undone. A valid report written while Claude Code
+// was refused some actions (the state says "Not done") is incomplete: reusing it would turn the skipped work into a success.
+fn report_is_final(root: &Path, today: NaiveDate) -> bool {
+    if !report_exists_on(root, today) { return false; }
+    let s = read_state(root);
+    let from_today = Local.timestamp_opt(s.start, 0).single().is_some_and(|d| d.date_naive() == today);
+    !(from_today && !s.ok && !s.denied.is_empty())
+}
+
 // The attempts of one run. Returns the result and the tools Claude Code was refused (names only), collected over all attempts.
 fn run_attempts(root: &Path) -> (Result<(), String>, Vec<String>) {
-    if report_exists_on(root, Local::now().date_naive()) { return (Ok(()), vec![]); }
+    run_attempts_with(root, Local::now().date_naive(), preflight, &mut attempt, RETRY_WAIT)
+}
+// `redo` is true when a report of today already exists but was left incomplete: the run itself must then end cleanly, because the old
+// report on disk proves nothing about the new run.
+type Attempt<'a> = dyn FnMut(&Path, bool) -> (Result<(), String>, Vec<String>) + 'a;
+fn run_attempts_with(
+    root: &Path, today: NaiveDate, pre: fn() -> Result<(), String>,
+    att: &mut Attempt, wait: Duration,
+) -> (Result<(), String>, Vec<String>) {
+    if report_is_final(root, today) { return (Ok(()), vec![]); }
+    let redo = report_exists_on(root, today);
     if !keywords_set(root) { return (Err("Add at least one keyword in Search settings.".into()), vec![]); }
-    if let Err(e) = preflight() { return (Err(e), vec![]); }
+    if let Err(e) = pre() { return (Err(e), vec![]); }
     let mut denied_all: Vec<String> = vec![];
     let mut last = String::new();
     for n in 1..=ATTEMPTS {
-        let (res, denied) = attempt(root);
+        let (res, denied) = att(root, redo);
         for d in denied { if !denied_all.contains(&d) { denied_all.push(d); } }
         match res {
             Ok(()) => return (Ok(()), denied_all),
             Err(e) => last = e,
         }
         // Not logged in or not installed will not fix itself in ten minutes; a network hiccup might.
-        if n < ATTEMPTS && !last.contains("logged in") && !last.contains("not installed") { std::thread::sleep(RETRY_WAIT); } else { break; }
+        if n < ATTEMPTS && !last.contains("logged in") && !last.contains("not installed") && !last.contains("update") { std::thread::sleep(wait); } else { break; }
     }
     (Err(last), denied_all)
 }
@@ -735,6 +762,67 @@ mod tests {
         assert!(report_exists_on(&root, day), "a report the kit validator accepts is finished");
         assert!(!report_exists_on(&root, NaiveDate::from_ymd_opt(2026, 11, 10).unwrap()));
     }
+    // A folder with the kit's validator, keywords set, and a valid dummy report for `day` (YYYY-MM-DD).
+    fn folder_with_report(name: &str, day: &str) -> (PathBuf, NaiveDate) {
+        let root = kit_folder(name);
+        let d = root.join("02_workflow/Laporan_Pagi").join(day);
+        fs::create_dir_all(&d).unwrap();
+        let mut v = serde_json::from_str::<serde_json::Value>(&kit_sample_report(&root)).unwrap();
+        v["tanggal"] = day.into();
+        fs::write(d.join(format!("{day}_Laporan_Pagi.json")), v.to_string()).unwrap();
+        fs::create_dir_all(settings_dir(&root)).unwrap();
+        fs::write(settings_dir(&root).join("search_settings.json"), r#"{"kata_kunci":["Werkstudent"]}"#).unwrap();
+        (root, NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap())
+    }
+    fn state_on(day: NaiveDate, ok: bool, denied: &[&str]) -> RunState {
+        let t = Local.from_local_datetime(&day.and_hms_opt(7, 30, 0).unwrap()).earliest().unwrap().timestamp();
+        RunState { start: t, end: t + 60, ok, error: if ok { String::new() } else { "Not done".into() }, denied: denied.iter().map(|d| d.to_string()).collect() }
+    }
+
+    #[test]
+    fn a_same_day_retry_never_turns_an_incomplete_report_into_success_by_reusing_it() {
+        let (root, today) = folder_with_report("redo", "2026-11-09");
+        // The earlier run wrote a valid report but Claude Code was refused an action: the state says "Not done".
+        write_state(&root, &state_on(today, false, &["Bash"]));
+        assert!(report_exists_on(&root, today) && !report_is_final(&root, today));
+        // The retry must run again (not reuse the report) and must say it is a redo.
+        let mut calls: Vec<bool> = vec![];
+        let (r, d) = run_attempts_with(&root, today, || Ok(()), &mut |_, redo| { calls.push(redo); (Err("Not done: still refused.".into()), vec!["Bash".into()]) }, Duration::ZERO);
+        assert_eq!(calls, vec![true; ATTEMPTS as usize], "every attempt is a redo");
+        assert!(r.is_err() && d == vec!["Bash".to_string()], "{r:?}");
+        // Skipped work resolved in the new run (no refusals): the retry ends as a success.
+        let (r, d) = run_attempts_with(&root, today, || Ok(()), &mut |_, redo| { assert!(redo); (Ok(()), vec![]) }, Duration::ZERO);
+        assert!(r.is_ok() && d.is_empty());
+        // Refused again: the outcome stays "Not done" (the caller judges by the new run's own list).
+        let (r, d) = run_attempts_with(&root, today, || Ok(()), &mut |_, _| (Ok(()), vec!["Bash".into()]), Duration::ZERO);
+        assert!(r.is_ok());
+        assert!(!outcome(r.is_ok(), "", &d).0);
+    }
+
+    #[test]
+    fn a_redo_needs_a_clean_run_of_its_own_not_the_old_report_on_disk() {
+        // attempt() decides with `clean`: exit code 0 and no error text; the report from the earlier run proves nothing.
+        let clean = run_counts;
+        assert!(clean(false, Some(1), "boom"), "a first run keeps the old rule: the report decides");
+        assert!(!clean(true, Some(1), "") && !clean(true, None, "") && !clean(true, Some(0), "boom"));
+        assert!(clean(true, Some(0), ""));
+    }
+
+    #[test]
+    fn normal_same_day_reuse_is_kept() {
+        let (root, today) = folder_with_report("reuse", "2026-11-09");
+        let boom: &mut Attempt = &mut |_, _| panic!("no run may start");
+        // No state at all (a manual run), a clean state, and a state from another day all reuse the valid report.
+        assert!(run_attempts_with(&root, today, || Err("must not be asked".into()), boom, Duration::ZERO).0.is_ok());
+        write_state(&root, &state_on(today, true, &[]));
+        assert!(run_attempts_with(&root, today, || Err("must not be asked".into()), boom, Duration::ZERO).0.is_ok());
+        write_state(&root, &state_on(today.pred_opt().unwrap(), false, &["Bash"]));
+        assert!(report_is_final(&root, today), "an incomplete run of yesterday says nothing about today's report");
+        // A failed run without refused actions and a valid report on disk (written by hand): reused, as before.
+        write_state(&root, &state_on(today, false, &[]));
+        assert!(report_is_final(&root, today));
+    }
+
     #[test]
     fn without_the_kit_validator_no_report_counts() {
         let root = tmp("rep-noscript");
@@ -794,13 +882,13 @@ mod tests {
     #[test]
     fn the_unattended_note_names_the_script_folder_and_the_two_limits() {
         let n = note(Path::new("/x/pkg"), Path::new("/x/pkg/Helmi 1"));
-        assert!(n.contains("full shell") && n.contains("Never use sudo") && n.contains("`./Helmi 1/--settings/scripts/`"), "{n}");
+        assert!(n.contains("limited to the kit's own scripts") && !n.contains("full shell") && n.contains("Never use sudo") && n.contains("python3 ./Helmi 1/--settings/scripts/<name>.py"), "{n}");
     }
     #[test]
     fn the_unattended_note_preserves_literal_braces_in_the_profile_path() {
         let n = note(Path::new("/x/pkg"), Path::new("/x/pkg/Dummy {SP} {ROOT}"));
         assert!(n.contains("exactly `/x/pkg/Dummy {SP} {ROOT}`"), "{n}");
-        assert!(n.contains("`./Dummy {SP} {ROOT}/--settings/scripts/`"), "{n}");
+        assert!(n.contains("python3 ./Dummy {SP} {ROOT}/--settings/scripts/<name>.py"), "{n}");
     }
     #[test]
     fn the_unattended_note_never_installs_and_chat_rules_need_a_clear_yes() {
