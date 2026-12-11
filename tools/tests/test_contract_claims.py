@@ -125,6 +125,15 @@ class ShellScriptsExist(unittest.TestCase):
                    if not os.path.isfile(os.path.join(SCRIPTS, s))}
         self.assertEqual(missing, {}, "scripts named in kit files but missing from scripts/")
 
+    def test_script_calls_use_the_plain_form_the_app_allows(self):
+        # The app's shell rule matches `python3 ./--settings/scripts/<name>.py` directly. A flag between python3 and the path
+        # (for example `python3 -I`) is denied, so no instruction file may use one.
+        bad = []
+        for path in (p for p in kit_text_files() if p.endswith(".md")):
+            for m in re.finditer(r"python3 -\w+ \S*scripts/", read(path)):
+                bad.append(f"{os.path.relpath(path, ROOT)}: {m.group(0)}")
+        self.assertEqual(bad, [])
+
     def test_sinta_link_check_script_is_present(self):
         # Sinta is the scheduled agent. Its link check is the only shell call in its card, so it is the one to protect.
         self.assertTrue(os.path.isfile(os.path.join(SCRIPTS, "check_links.py")))

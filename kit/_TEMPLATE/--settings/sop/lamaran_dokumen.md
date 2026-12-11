@@ -72,7 +72,7 @@ salah. Setelah dibekukan, lamaran ke-2 dan seterusnya jauh lebih cepat.*
 **5. Build CV dan cover letter:**
 Sebelum build, isi `_sumber` di tiap entry `cv_content.json` (ID raw_facts per bullet, daftar
 sejajar dengan `bullets`), lalu jalankan
-`python3 -I ./--settings/scripts/check_facts.py 01_user_documents/raw_facts_about_you.md <cv_content.json> <cl_content.json>`.
+`python3 ./--settings/scripts/check_facts.py 01_user_documents/raw_facts_about_you.md <cv_content.json> <cl_content.json>`.
 Ditolak (exit 1) kalau ada bullet tanpa ID, ID tidak ada di raw_facts, atau ID bertanda DICORET.
 Perbaiki JSON sampai lolos; jangan lanjut build.
 ```
