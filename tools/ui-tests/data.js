@@ -51,7 +51,7 @@ async function open(scan){ const r=await launch({vp:{width:1300,height:900},scan
  // tracker problems from the scan (missing, missing_copy, unreadable): the banner says what is wrong, Restore only when a good copy exists,
  // moves are refused before any dialog or drag, and the cards stay visible
  const AP=[{id:'7',name:'Tracked GmbH',company:'Tracked GmbH',role:'Analyst',status:'Applied',fit:.7,date:'2026-11-01',next:'',due:'',folder:'',stage:'',missing:false,prep:false}];
- for (const [prob, re, restore] of [['missing',/is missing, so this list/,false],['missing_copy',/last good copy is still there/,true],['unreadable',/cannot read applications\.json/,false]]) {
+ for (const [prob, re, restore] of [['missing',/is missing\. The cards shown come from your other sources/,false],['missing_copy',/The cards shown come from the last good copy/,true],['unreadable',/cannot read applications\.json/,false]]) {
    const r=await launch({vp:{width:1300,height:900},scan:{apps_problem:prob,apps:AP}}); const p=r.p;
    await p.click('nav a[data-view="apps"]'); await p.waitForTimeout(500);
    const b=await p.evaluate(()=>{ const el=document.getElementById('appsProblem'); return {banner:!!el, text:el?el.innerText:'', restore:!!document.getElementById('btnTrackerRestore'), retry:!!document.getElementById('btnTrackerRetry'), cards:document.querySelectorAll('.card[data-id]').length, blocked:window.trackerBlocksMove()}; });
@@ -65,11 +65,30 @@ async function open(scan){ const r=await launch({vp:{width:1300,height:900},scan
    t(!drag, prob+': a card cannot be dragged to another column');
    const mv=await p.evaluate(async()=>{ window.__calls.length=0; await moveApp('7','Applied','Interview'); return {mv:window.__calls.filter(c=>c.cmd==='move_application').length, dialog:!!document.getElementById('dlgOk'), toast:document.getElementById('toastMsg').textContent}; });
    t(mv.mv===0 && !mv.dialog && /paused/i.test(mv.toast), prob+': a move (Sent/Interview path too) is refused before any dialog ('+mv.toast.slice(0,40)+')');
+   // bulk move from the board: select a card and press Move, nothing is moved and no dialog opens
+   await p.click('#btSel').catch(()=>{}); await p.waitForTimeout(200);
+   await p.click('.card[data-id="7"]').catch(()=>{}); await p.waitForTimeout(200);
+   await p.evaluate(()=>{ window.__calls.length=0; });
+   await p.click('#btMove').catch(()=>{}); await p.waitForTimeout(400);
+   const bulk=await p.evaluate(()=>({mv:window.__calls.filter(c=>c.cmd==='move_application').length, dlg:!!document.getElementById('dlgOk'), toast:document.getElementById('toastMsg')?document.getElementById('toastMsg').textContent:''}));
+   t(bulk.mv===0 && !bulk.dlg && /paused/i.test(bulk.toast), prob+': bulk move on a read-only tracker: no move call, no dialog ('+JSON.stringify(bulk)+')');
+   await p.evaluate(()=>{ const b=document.getElementById('btSel'); if(b&&/Done|Fertig|Selesai/.test(b.textContent)) b.click(); });
+   await p.waitForTimeout(200);
    if (restore) {
-     await p.evaluate(()=>{ window.__extra=Object.assign(window.__extra||{},{restore_tracker:'applications.damaged_2026-11-14.json'}); window.__calls.length=0; });
-     await p.click('#btnTrackerRestore'); await p.waitForTimeout(500);
-     const rs=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='restore_tracker').length);
-     t(rs===1, prob+': Restore runs once and the app refreshes after it');
+     // Restore: the app restores once, rescans, the healthy scan clears the banner, and Sent -> Interview is live again
+     await p.evaluate((apps)=>{ window.__extra=Object.assign(window.__extra||{},{restore_tracker:'applications.damaged_2026-11-14.json', heal:{'/x/pengguna':{apps_problem:'',apps}}}); window.__calls.length=0; }, AP);
+     await p.click('#btnTrackerRestore'); await p.waitForTimeout(600);
+     const after=await p.evaluate(()=>({restore:window.__calls.filter(c=>c.cmd==='restore_tracker').length, scans:window.__calls.filter(c=>c.cmd==='scan').length, banner:!!document.getElementById('appsProblem'), toast:document.getElementById('toastMsg').textContent}));
+     t(after.restore===1 && after.scans>=1 && !after.banner && /damaged_2026-11-14/.test(after.toast), prob+': Restore runs once, rescans, and the banner clears ('+JSON.stringify(after)+')');
+     // Sent -> Interview through the card drawer: the real move call carries the right id
+     await p.evaluate(()=>{ window.__calls.length=0; });
+     await p.click('.card[data-id="7"]').catch(()=>{}); await p.waitForTimeout(400);
+     await p.evaluate(()=>{ const s=document.getElementById('drMoveTo'); if(s){ s.value='Interview'; } });
+     await p.click('#drMove').catch(()=>{}); await p.waitForTimeout(400);
+     await p.evaluate(()=>{ const s=document.getElementById('dlgSel'); if(s) s.value='Interview R1'; });
+     await p.click('#dlgOk').catch(()=>{}); await p.waitForTimeout(500);
+     const mvc=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='move_application').map(c=>c.args));
+     t(mvc.length===1 && String(mvc[0].id)==='7' && mvc[0].status==='Interview R1', prob+': after restore, Sent -> Interview calls move with the right id ('+JSON.stringify(mvc)+')');
    }
    if (prob==='unreadable') {
      await p.evaluate(()=>{ window.__calls.length=0; }); await p.click('#btnTrackerRetry'); await p.waitForTimeout(400);
