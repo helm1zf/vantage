@@ -63,6 +63,10 @@ pub struct RunState {
     // Tools Claude Code was not allowed to use during the run (names only: never a command, a path or an input).
     #[serde(default)]
     pub denied: Vec<String>,
+    // Today's report on disk is valid but its skipped work is still not resolved. It survives a later run that fails before Sinta
+    // starts (login, version, storage), which has no refused-tool list of its own, so the next retry cannot reuse the old report.
+    #[serde(default)]
+    pub incomplete: bool,
 }
 pub fn read_state(root: &Path) -> RunState {
     fs::read_to_string(state_path(root)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
@@ -91,13 +95,24 @@ fn local_ts(n: NaiveDateTime) -> i64 {
 // before it builds the report, so the scheduler and the kit cannot disagree. If the validator cannot run, the report
 // does not count and the run is reported as not done.
 pub fn report_exists_on(root: &Path, day: NaiveDate) -> bool {
+    report_files(root, day).iter().any(|report| kit_validator_ok(root, report))
+}
+fn report_files(root: &Path, day: NaiveDate) -> Vec<PathBuf> {
     let dir = root.join("02_workflow").join("Laporan_Pagi").join(day.format("%Y-%m-%d").to_string());
-    let Ok(files) = fs::read_dir(dir) else { return false };
-    let reports: Vec<PathBuf> = files.flatten().map(|entry| entry.path()).filter(|path| {
+    let Ok(files) = fs::read_dir(dir) else { return vec![] };
+    files.flatten().map(|entry| entry.path()).filter(|path| {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         name.contains("Laporan_Pagi") && name.ends_with(".json") && path.is_file()
-    }).collect();
-    reports.iter().any(|report| kit_validator_ok(root, report))
+    }).collect()
+}
+// A report file as it was (name, last change, size): a redo is judged against these.
+type Stamp = (PathBuf, Option<SystemTime>, u64);
+fn report_stamps(root: &Path, day: NaiveDate) -> Vec<Stamp> {
+    report_files(root, day).into_iter().map(|p| { let m = fs::metadata(&p).ok(); (p, m.as_ref().and_then(|m| m.modified().ok()), m.map(|m| m.len()).unwrap_or(0)) }).collect()
+}
+// True only when this run wrote or rewrote a report the kit validator accepts: a file that is new, or one that changed since `before`.
+fn fresh_report_exists(root: &Path, day: NaiveDate, before: &[Stamp]) -> bool {
+    report_stamps(root, day).iter().any(|st| !before.contains(st) && kit_validator_ok(root, &st.0))
 }
 
 // Runs the kit validator on one report file. True only when it prints OK and exits 0.
@@ -163,6 +178,8 @@ pub struct SchedStatus {
     reason: String,
     can_retry: bool,
     last_denied: Vec<String>,
+    // A run holds the lock right now: the page waits and keeps its retry button off until it ends.
+    running: bool,
 }
 
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
@@ -295,7 +312,7 @@ fn read_status(root: &str) -> SchedStatus {
 // The status from the saved time (None = no task saved for this folder) and what the OS says (`running`). Pure, so tests can check every case.
 pub(crate) fn status_with(root: &str, saved: Option<(u32, u32)>, running: bool) -> SchedStatus {
     let st = read_state(Path::new(root));
-    let mut s = SchedStatus { supported: supported(), last_end: st.end, last_ok: st.ok, last_error: st.error, last_denied: st.denied, ..Default::default() };
+    let mut s = SchedStatus { supported: supported(), last_end: st.end, last_ok: st.ok, last_error: st.error, last_denied: st.denied, running: lock_busy(Path::new(root)), ..Default::default() };
     if let Some((h, m)) = saved {
         s.time = format!("{h:02}:{m:02}");
         if running {
@@ -357,6 +374,31 @@ pub fn sched_set(root: String, on: bool, time: String) -> Result<SchedStatus, St
     }
 }
 
+#[derive(Serialize, Default, Debug, PartialEq)]
+pub struct SchedRunReply { started: bool, reason: String, can_retry: bool }
+
+// "Run the last report again now" for the page: the same program and flag the daily task starts, so the same lock, state file and
+// report check apply. It starts the run apart and does not wait; the outcome comes through `sched_status`.
+pub(crate) fn run_now_in(root: &str, start: &dyn Fn(&str) -> Result<(), String>) -> SchedRunReply {
+    let no = |reason: &str, can_retry: bool| SchedRunReply { started: false, reason: reason.into(), can_retry };
+    if !Path::new(root).join("02_workflow").is_dir() { return no("Please select your Vantage folder first.", false); }
+    if lock_busy(Path::new(root)) { return no("Another run is going on.", true); }
+    match start(root) { Ok(()) => SchedRunReply { started: true, reason: String::new(), can_retry: false }, Err(e) => no(&e, true) }
+}
+fn spawn_run(root: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|_| "Vantage could not find its own program to start the run.".to_string())?;
+    let mut c = Command::new(exe);
+    crate::quiet(&mut c);
+    let mut child = c.arg(FLAG).arg(root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        .map_err(|_| "The run could not be started on this computer.".to_string())?;
+    std::thread::spawn(move || { let _ = child.wait(); });   // no zombie; the run's result is in the state file
+    Ok(())
+}
+#[tauri::command]
+pub fn sched_run_now(root: String) -> Result<SchedRunReply, String> {
+    Ok(run_now_in(&root, &spawn_run))
+}
+
 // "--run-report <folder>" from the command line, if present.
 pub fn run_report_arg(args: &[String]) -> Option<String> {
     let i = args.iter().position(|a| a == FLAG)?;
@@ -380,6 +422,8 @@ fn attempt(root: &Path, redo: bool) -> (Result<(), String>, Vec<String>) {
     crate::ensure_agents(&work, root);
     if let Err(e) = crate::nova::version_gate(&bin) { return (Err(e), vec![]); }
     // The run's private files live until this function ends: after the run, after a timeout and after a failed start.
+    let today = Local::now().date_naive();
+    let before = if redo { report_stamps(root, today) } else { vec![] };
     let (mut cmd, _files) = match crate::nova::cli_command(&bin, &work, root, &note(&work, root), "sonnet", &[]) { Ok(x) => x, Err(e) => return (Err(e), vec![]) };
     match crate::nova::agent_args(&_files, &work, "sinta") { Ok(a) => { cmd.args(a); } Err(e) => return (Err(e), vec![]) }
     cmd.args(["--max-budget-usd", "8.00"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -406,10 +450,11 @@ fn attempt(root: &Path, redo: bool) -> (Result<(), String>, Vec<String>) {
     let end = reader.join().unwrap_or_default();
     let _ = errs.join();
     if too_long { return (Err("The search took longer than 45 minutes and was stopped.".into()), end.denied); }
-    // A redo must prove itself: the report already on disk is the old, incomplete one.
+    // A redo must prove itself: the report already on disk is the old, incomplete one, so only a report this run wrote or rewrote counts.
     let clean = run_counts(redo, code, &end.error);
-    if clean && report_exists_on(root, Local::now().date_naive()) { return (Ok(()), end.denied); }
-    let err = match wait_error { Some(e) => e, None => friendly_error(&end.error, code) };
+    let done = clean && if redo { fresh_report_exists(root, Local::now().date_naive(), &before) } else { report_exists_on(root, Local::now().date_naive()) };
+    if done { return (Ok(()), end.denied); }
+    let err = match wait_error { Some(e) => e, None if redo && clean => "Not done: the run ended without writing a new report, so the earlier incomplete report was not reused.".to_string(), None => friendly_error(&end.error, code) };
     (Err(err), end.denied)
 }
 // Whether the run itself may decide the outcome. A redo (an incomplete report of today already exists) must end cleanly on its own.
@@ -435,21 +480,34 @@ pub fn with_denied(error: &str, denied: &[String]) -> String {
     format!("{error} Claude Code was not allowed to use: {}.", denied.join(", "))
 }
 
+// Writes the outcome of a run and returns what the page shows. A failed run keeps the "incomplete" mark of an earlier run of today:
+// when it stopped before Sinta started (login, version, storage) it has no refused-tool list of its own, but today's report is still unfinished.
+pub(crate) fn record_run(root: &Path, start: i64, ok: bool, error: &str, denied: Vec<String>) -> (bool, String) {
+    let (ok, error) = outcome(ok, error, &denied);
+    let prev = read_state(root);
+    let same_day = |t: i64| Local.timestamp_opt(t, 0).single().zip(Local.timestamp_opt(start, 0).single()).is_some_and(|(a, b)| a.date_naive() == b.date_naive());
+    let incomplete = !ok && (!denied.is_empty() || (same_day(prev.start) && !prev.ok && (prev.incomplete || !prev.denied.is_empty())));
+    write_state(root, &RunState { start, end: now_ts(), ok, error: error.clone(), denied, incomplete });
+    (ok, error)
+}
+
+// Whether a run holds the lock right now (the daily task, or a retry from the page).
+fn lock_busy(root: &Path) -> bool {
+    fs::metadata(lock_path(root)).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|e| e < LOCK_STALE)
+}
+
 // The whole unattended run. Returns the exit code.
 pub fn run_scheduled(root: &str) -> i32 {
     let root = PathBuf::from(root);
     let start = now_ts();
     // Every outcome is written to the state file, so the page shows it the next time the app opens (the run itself has no window).
     let finish = |ok: bool, error: &str, denied: Vec<String>| {
-        let (ok, error) = outcome(ok, error, &denied);
-        write_state(&root, &RunState { start, end: now_ts(), ok, error: error.clone(), denied });
+        let (ok, error) = record_run(&root, start, ok, error, denied);
         notify(&if ok { "Your Morning Report is ready.".to_string() } else { format!("Morning Report failed: {error}") });
         if ok { 0 } else { 1 }
     };
     if !root.join("02_workflow").is_dir() { return finish(false, "The Vantage folder was not found.", vec![]); }
-    if let Ok(m) = fs::metadata(lock_path(&root)).and_then(|m| m.modified()) {
-        if m.elapsed().map(|e| e < LOCK_STALE).unwrap_or(false) { return 0; }   // another run is going on
-    }
+    if lock_busy(&root) { return 0; }   // another run is going on
     let _ = fs::create_dir_all(settings_dir(&root));
     let _ = fs::write(lock_path(&root), now_ts().to_string());
     let (result, denied) = run_attempts(&root);
@@ -475,7 +533,7 @@ fn report_is_final(root: &Path, today: NaiveDate) -> bool {
     if !report_exists_on(root, today) { return false; }
     let s = read_state(root);
     let from_today = Local.timestamp_opt(s.start, 0).single().is_some_and(|d| d.date_naive() == today);
-    !(from_today && !s.ok && !s.denied.is_empty())
+    !(from_today && !s.ok && (!s.denied.is_empty() || s.incomplete))
 }
 
 // The attempts of one run. Returns the result and the tools Claude Code was refused (names only), collected over all attempts.
@@ -587,7 +645,7 @@ mod tests {
     fn a_report_that_succeeds_despite_a_refused_optional_action_shows_no_error() {
         // The run wrote its report (ok) while Claude Code was refused one optional tool: the status keeps the names, not the commands.
         let root = tmp("optional_denial");
-        write_state(&root, &RunState { start: 1, end: 2, ok: true, error: String::new(), denied: vec!["WebFetch".into()] });
+        write_state(&root, &RunState { start: 1, end: 2, ok: true, error: String::new(), denied: vec!["WebFetch".into()], incomplete: false });
         let s = status_with(root.to_str().unwrap(), Some((7, 0)), true);
         assert!(s.last_ok && s.last_error.is_empty(), "{s:?}");
         assert_eq!(s.last_denied, vec!["WebFetch".to_string()]);
@@ -776,7 +834,7 @@ mod tests {
     }
     fn state_on(day: NaiveDate, ok: bool, denied: &[&str]) -> RunState {
         let t = Local.from_local_datetime(&day.and_hms_opt(7, 30, 0).unwrap()).earliest().unwrap().timestamp();
-        RunState { start: t, end: t + 60, ok, error: if ok { String::new() } else { "Not done".into() }, denied: denied.iter().map(|d| d.to_string()).collect() }
+        RunState { start: t, end: t + 60, ok, error: if ok { String::new() } else { "Not done".into() }, denied: denied.iter().map(|d| d.to_string()).collect(), incomplete: false }
     }
 
     #[test]
@@ -806,6 +864,72 @@ mod tests {
         assert!(clean(false, Some(1), "boom"), "a first run keeps the old rule: the report decides");
         assert!(!clean(true, Some(1), "") && !clean(true, None, "") && !clean(true, Some(0), "boom"));
         assert!(clean(true, Some(0), ""));
+    }
+
+    #[test]
+    fn a_redo_that_exits_cleanly_without_a_new_report_does_not_count() {
+        let (root, today) = folder_with_report("fresh", "2026-11-09");
+        let report = root.join("02_workflow/Laporan_Pagi/2026-11-09/2026-11-09_Laporan_Pagi.json");
+        let before = report_stamps(&root, today);
+        // Exit 0, no error, and the old file untouched: the old report proves nothing.
+        assert!(report_exists_on(&root, today) && !fresh_report_exists(&root, today, &before));
+        // The run rewrites the report (file changed): it counts.
+        let text = fs::read_to_string(&report).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&report).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+        drop(f);
+        assert!(fresh_report_exists(&root, today, &before), "a rewritten valid report is fresh");
+        // A new report file (the kit's redo has its own name) counts too; an invalid new file does not.
+        let before = report_stamps(&root, today);
+        fs::write(root.join("02_workflow/Laporan_Pagi/2026-11-09/2026-11-09_Laporan_Pagi_run2.json"), "{}").unwrap();
+        assert!(!fresh_report_exists(&root, today, &before), "a new but invalid file is not a report");
+        fs::write(root.join("02_workflow/Laporan_Pagi/2026-11-09/2026-11-09_Laporan_Pagi_run2.json"), text).unwrap();
+        assert!(fresh_report_exists(&root, today, &before));
+    }
+
+    #[test]
+    fn a_failure_before_sinta_starts_keeps_todays_report_unfinished() {
+        let (root, today) = folder_with_report("preflight", "2026-11-09");
+        write_state(&root, &state_on(today, false, &["Bash"]));
+        let start = read_state(&root).start + 3600;
+        // The retry stops at the login check: no refused list of its own, yet today's report is still incomplete.
+        let (ok, text) = record_run(&root, start, false, "Claude Code is not logged in.", vec![]);
+        assert!(!ok && text == "Claude Code is not logged in.", "the newest error stays visible: {text}");
+        let s = read_state(&root);
+        assert!(s.incomplete && !s.ok && s.error == text, "{s:?}");
+        assert!(!report_is_final(&root, today), "the next retry must not reuse the old report");
+        // The next retry really runs Sinta (and the login check first), it is not satisfied by the old file.
+        let asked = std::cell::Cell::new(false);
+        let _ = asked;
+        let mut ran = 0;
+        let (r, _) = run_attempts_with(&root, today, || Ok(()), &mut |_, redo| { ran += 1; assert!(redo); (Ok(()), vec![]) }, Duration::ZERO);
+        assert!(r.is_ok() && ran == 1);
+        let (r, _) = run_attempts_with(&root, today, || Err("Claude Code is not logged in.".into()), &mut |_, _| panic!("must stop at the check"), Duration::ZERO);
+        assert!(r.is_err(), "the check ran again and its failure is the result");
+        // A clean run ends the mark; a first-ever failure without an earlier report sets none.
+        let (ok, _) = record_run(&root, start + 60, true, "", vec![]);
+        assert!(ok && !read_state(&root).incomplete);
+        let other = tmp("preflight-none");
+        record_run(&other, start, false, "Claude Code is not logged in.", vec![]);
+        assert!(!read_state(&other).incomplete);
+    }
+
+    #[test]
+    fn run_now_uses_the_same_lock_and_reports_what_happened() {
+        let root = tmp("runnow");
+        let r = root.to_string_lossy().to_string();
+        let never: &dyn Fn(&str) -> Result<(), String> = &|_| panic!("must not start");
+        assert_eq!(run_now_in(&r, never), SchedRunReply { started: false, reason: "Please select your Vantage folder first.".into(), can_retry: false });
+        fs::create_dir_all(root.join("02_workflow")).unwrap();
+        fs::create_dir_all(settings_dir(&root)).unwrap();
+        fs::write(lock_path(&root), "1").unwrap();
+        assert!(status_with(&r, None, false).running, "the page sees a running run");
+        assert_eq!(run_now_in(&r, never), SchedRunReply { started: false, reason: "Another run is going on.".into(), can_retry: true });
+        fs::remove_file(lock_path(&root)).unwrap();
+        assert!(!status_with(&r, None, false).running);
+        assert_eq!(run_now_in(&r, &|_| Ok(())), SchedRunReply { started: true, reason: String::new(), can_retry: false });
+        let bad = run_now_in(&r, &|_| Err("The run could not be started on this computer.".into()));
+        assert!(!bad.started && bad.can_retry && !bad.reason.is_empty());
     }
 
     #[test]
@@ -846,7 +970,7 @@ mod tests {
     fn the_run_state_survives_and_defaults_to_nothing() {
         let root = tmp("state");
         assert_eq!(read_state(&root), RunState::default());
-        let s = RunState { start: 10, end: 20, ok: false, error: "Claude Code is not logged in.".into(), denied: vec!["WebFetch".into()] };
+        let s = RunState { start: 10, end: 20, ok: false, error: "Claude Code is not logged in.".into(), denied: vec!["WebFetch".into()], incomplete: false };
         write_state(&root, &s);
         assert_eq!(read_state(&root), s);
     }
