@@ -29,8 +29,6 @@ Unattended, never install a package or program and never change this computer: i
 const ATTEMPTS: u32 = 3;
 const RETRY_WAIT: Duration = Duration::from_secs(10 * 60);
 const RUN_LIMIT: Duration = Duration::from_secs(45 * 60);
-// Longer than the worst case (every attempt at its limit plus the waits between them): a live run is never taken for a dead one.
-const LOCK_STALE: Duration = Duration::from_secs(4 * 3600);
 
 fn settings_dir(root: &Path) -> PathBuf {
     root.join("01_user_documents").join("--usersettings")
@@ -312,7 +310,7 @@ fn read_status(root: &str) -> SchedStatus {
 // The status from the saved time (None = no task saved for this folder) and what the OS says (`running`). Pure, so tests can check every case.
 pub(crate) fn status_with(root: &str, saved: Option<(u32, u32)>, running: bool) -> SchedStatus {
     let st = read_state(Path::new(root));
-    let mut s = SchedStatus { supported: supported(), last_end: st.end, last_ok: st.ok, last_error: st.error, last_denied: st.denied, running: lock_busy(Path::new(root)), ..Default::default() };
+    let mut s = SchedStatus { supported: supported(), last_end: st.end, last_ok: st.ok, last_error: st.error, last_denied: st.denied, running: lock_busy(Path::new(root)).unwrap_or(false), ..Default::default() };
     if let Some((h, m)) = saved {
         s.time = format!("{h:02}:{m:02}");
         if running {
@@ -382,8 +380,28 @@ pub struct SchedRunReply { started: bool, reason: String, can_retry: bool }
 pub(crate) fn run_now_in(root: &str, start: &dyn Fn(&str) -> Result<(), String>) -> SchedRunReply {
     let no = |reason: &str, can_retry: bool| SchedRunReply { started: false, reason: reason.into(), can_retry };
     if !Path::new(root).join("02_workflow").is_dir() { return no("Please select your Vantage folder first.", false); }
-    if lock_busy(Path::new(root)) { return no("Another run is going on.", true); }
+    match lock_busy(Path::new(root)) {
+        Ok(true) => return no("Another run is going on.", true),
+        Ok(false) => {}
+        Err(_) => return no("Vantage could not check whether another run is going on. Check that the folder is writable, then try again.", true),
+    }
     match start(root) { Ok(()) => SchedRunReply { started: true, reason: String::new(), can_retry: false }, Err(e) => no(&e, true) }
+}
+// How long a new run has to take the lock before the page may be told "started". Losing the race ends in milliseconds.
+const HANDSHAKE: Duration = Duration::from_millis(2500);
+// `started` is true only when the run did not end at once with BUSY_EXIT (it lost to a run that started at the same moment).
+pub(crate) fn handshake(child: &mut std::process::Child, window: Duration) -> Result<(), String> {
+    let t0 = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.code() == Some(BUSY_EXIT) => return Err("Another run is going on.".into()),
+            Ok(Some(st)) if st.code() == Some(2) => return Err("Vantage could not take its run lock. Check that the folder is writable, then try again.".into()),
+            Ok(Some(_)) => return Ok(()),   // it ran and ended; its outcome is in the state file
+            Ok(None) if t0.elapsed() >= window => return Ok(()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => return Ok(()),
+        }
+    }
 }
 fn spawn_run(root: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|_| "Vantage could not find its own program to start the run.".to_string())?;
@@ -391,12 +409,14 @@ fn spawn_run(root: &str) -> Result<(), String> {
     crate::quiet(&mut c);
     let mut child = c.arg(FLAG).arg(root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         .map_err(|_| "The run could not be started on this computer.".to_string())?;
+    let r = handshake(&mut child, HANDSHAKE);
     std::thread::spawn(move || { let _ = child.wait(); });   // no zombie; the run's result is in the state file
-    Ok(())
+    r
 }
+// Runs apart from the window thread: the short handshake must not freeze the page.
 #[tauri::command]
-pub fn sched_run_now(root: String) -> Result<SchedRunReply, String> {
-    Ok(run_now_in(&root, &spawn_run))
+pub async fn sched_run_now(root: String) -> Result<SchedRunReply, String> {
+    tauri::async_runtime::spawn_blocking(move || run_now_in(&root, &spawn_run)).await.map_err(|e| e.to_string())
 }
 
 // "--run-report <folder>" from the command line, if present.
@@ -491,27 +511,55 @@ pub(crate) fn record_run(root: &Path, start: i64, ok: bool, error: &str, denied:
     (ok, error)
 }
 
-// Whether a run holds the lock right now (the daily task, or a retry from the page).
-fn lock_busy(root: &Path) -> bool {
-    fs::metadata(lock_path(root)).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|e| e < LOCK_STALE)
+// ---- One run at a time, across processes. The OS holds the lock (an advisory file lock): taking it is atomic, it is held until the
+// run's result is saved, and it is released by the OS when the run ends, crashes or is killed, so no stale-lock guess is needed.
+// The lock file itself is never deleted (deleting it would let two runs hold "the lock" on two different files).
+// A launch that loses the race exits with BUSY_EXIT, so whoever started it (the page, the daily task) can tell it did not run.
+pub const BUSY_EXIT: i32 = 3;
+#[derive(Debug)]
+pub(crate) struct RunLock { _file: fs::File }
+#[derive(Debug, PartialEq)]
+pub(crate) enum LockError { Busy, Unavailable(String) }
+impl RunLock {
+    pub(crate) fn take(root: &Path) -> Result<RunLock, LockError> {
+        fs::create_dir_all(settings_dir(root)).map_err(|e| LockError::Unavailable(e.to_string()))?;
+        let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path(root)).map_err(|e| LockError::Unavailable(e.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(RunLock { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(LockError::Busy),
+            Err(fs::TryLockError::Error(e)) => Err(LockError::Unavailable(e.to_string())),
+        }
+    }
+}
+// Whether a run holds the lock right now. Unreadable lock: an error, never "free".
+fn lock_busy(root: &Path) -> Result<bool, String> {
+    match RunLock::take(root) { Ok(_) => Ok(false), Err(LockError::Busy) => Ok(true), Err(LockError::Unavailable(e)) => Err(e) }
 }
 
-// The whole unattended run. Returns the exit code.
+// The whole unattended run. Returns the exit code (BUSY_EXIT when another run holds the lock).
 pub fn run_scheduled(root: &str) -> i32 {
-    let root = PathBuf::from(root);
+    run_scheduled_with(Path::new(root), &run_attempts)
+}
+pub(crate) fn run_scheduled_with(root: &Path, runner: &dyn Fn(&Path) -> (Result<(), String>, Vec<String>)) -> i32 {
     let start = now_ts();
     // Every outcome is written to the state file, so the page shows it the next time the app opens (the run itself has no window).
     let finish = |ok: bool, error: &str, denied: Vec<String>| {
-        let (ok, error) = record_run(&root, start, ok, error, denied);
+        let (ok, error) = record_run(root, start, ok, error, denied);
         notify(&if ok { "Your Morning Report is ready.".to_string() } else { format!("Morning Report failed: {error}") });
         if ok { 0 } else { 1 }
     };
     if !root.join("02_workflow").is_dir() { return finish(false, "The Vantage folder was not found.", vec![]); }
-    if lock_busy(&root) { return 0; }   // another run is going on
-    let _ = fs::create_dir_all(settings_dir(&root));
-    let _ = fs::write(lock_path(&root), now_ts().to_string());
-    let (result, denied) = run_attempts(&root);
-    let _ = fs::remove_file(lock_path(&root));
+    // The lock is held until the result is saved (the guard drops at the end of this function, after `finish`).
+    let _lock = match RunLock::take(root) {
+        Ok(l) => l,
+        Err(LockError::Busy) => return BUSY_EXIT,   // another run is going on: it keeps the state
+        Err(LockError::Unavailable(_)) => {
+            // Fail closed: without the lock, nothing runs and the state of a run that may be going on is not touched.
+            notify("Morning Report did not start: Vantage could not take its run lock. Check that the folder is writable.");
+            return 2;
+        }
+    };
+    let (result, denied) = runner(root);
     match result { Ok(()) => finish(true, "", denied), Err(e) => finish(false, &e, denied) }
 }
 
@@ -922,14 +970,70 @@ mod tests {
         assert_eq!(run_now_in(&r, never), SchedRunReply { started: false, reason: "Please select your Vantage folder first.".into(), can_retry: false });
         fs::create_dir_all(root.join("02_workflow")).unwrap();
         fs::create_dir_all(settings_dir(&root)).unwrap();
-        fs::write(lock_path(&root), "1").unwrap();
+        let held = RunLock::take(&root).unwrap();
         assert!(status_with(&r, None, false).running, "the page sees a running run");
         assert_eq!(run_now_in(&r, never), SchedRunReply { started: false, reason: "Another run is going on.".into(), can_retry: true });
-        fs::remove_file(lock_path(&root)).unwrap();
+        drop(held);
         assert!(!status_with(&r, None, false).running);
         assert_eq!(run_now_in(&r, &|_| Ok(())), SchedRunReply { started: true, reason: String::new(), can_retry: false });
         let bad = run_now_in(&r, &|_| Err("The run could not be started on this computer.".into()));
         assert!(!bad.started && bad.can_retry && !bad.reason.is_empty());
+    }
+
+    #[test]
+    fn two_launches_at_the_same_time_run_once_and_leave_one_consistent_state() {
+        let (root, _) = folder_with_report("race", "2026-11-09");
+        fs::create_dir_all(root.join("02_workflow")).unwrap();
+        let runs = std::sync::atomic::AtomicU32::new(0);
+        let gate = std::sync::Barrier::new(2);
+        let runner = |_: &Path| { runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst); std::thread::sleep(Duration::from_millis(400)); (Ok(()), vec![]) };
+        let codes: Vec<i32> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..2).map(|_| s.spawn(|| { gate.wait(); run_scheduled_with(&root, &runner) })).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1, "only one run may start: {codes:?}");
+        let mut sorted = codes.clone(); sorted.sort();
+        assert_eq!(sorted, vec![0, BUSY_EXIT], "the winner succeeds, the loser says it did not run: {codes:?}");
+        let st = read_state(&root);
+        assert!(st.ok && st.error.is_empty() && st.end >= st.start, "the loser must not touch the state: {st:?}");
+        // The lock is free again once the result is saved, and a later run works.
+        assert_eq!(run_scheduled_with(&root, &|_| (Err("later".into()), vec![])), 1);
+        assert_eq!(read_state(&root).error, "later");
+    }
+
+    #[test]
+    fn the_lock_is_held_until_the_result_is_saved_and_fails_closed() {
+        let (root, _) = folder_with_report("lockhold", "2026-11-09");
+        // While the runner works, the lock is held; the state of that run is already written when the lock is free again.
+        let r = run_scheduled_with(&root, &|root| { assert!(lock_busy(root).unwrap(), "held during the run"); (Ok(()), vec![]) });
+        assert_eq!(r, 0);
+        assert!(!lock_busy(&root).unwrap() && read_state(&root).ok, "released only after the state is saved");
+        // A panicking run still releases the lock (a crash or kill is released by the OS).
+        let _ = std::panic::catch_unwind(|| run_scheduled_with(&root, &|_| panic!("boom")));
+        assert!(!lock_busy(&root).unwrap());
+        // The lock cannot be opened: nothing runs and the state is left alone.
+        let before = read_state(&root);
+        fs::remove_file(lock_path(&root)).unwrap();
+        fs::create_dir(lock_path(&root)).unwrap();
+        assert_eq!(run_scheduled_with(&root, &|_| panic!("must not run without the lock")), 2);
+        assert_eq!(read_state(&root), before);
+        assert!(lock_busy(&root).is_err(), "an unreadable lock is never taken for free");
+    }
+
+    #[test]
+    fn the_page_is_told_started_only_when_the_new_run_did_not_lose_the_race() {
+        let spawn = |code: i32| {
+            #[cfg(unix)] { Command::new("sh").arg("-c").arg(format!("exit {code}")).spawn().unwrap() }
+            #[cfg(windows)] { Command::new("cmd").args(["/C", &format!("exit {code}")]).spawn().unwrap() }
+        };
+        let w = Duration::from_secs(10);
+        assert_eq!(handshake(&mut spawn(BUSY_EXIT), w), Err("Another run is going on.".to_string()));
+        assert!(handshake(&mut spawn(2), w).unwrap_err().contains("run lock"));
+        assert_eq!(handshake(&mut spawn(0), w), Ok(()));
+        assert_eq!(handshake(&mut spawn(1), w), Ok(()), "a run that failed has its error in the state file");
+        // Still working after the window: it holds the lock, so it started.
+        #[cfg(unix)]
+        { let mut c = Command::new("sleep").arg("5").spawn().unwrap(); assert_eq!(handshake(&mut c, Duration::from_millis(100)), Ok(())); let _ = c.kill(); let _ = c.wait(); }
     }
 
     #[test]
@@ -989,9 +1093,8 @@ mod tests {
     }
     #[test]
     fn a_run_that_is_still_working_is_never_taken_for_a_dead_one() {
-        // Worst case: every attempt runs to its limit and waits before the next. The lock and the Windows time limit must outlast that.
+        // The Windows time limit must outlast the worst case: every attempt runs to its limit and waits before the next.
         let worst = RUN_LIMIT * ATTEMPTS + RETRY_WAIT * (ATTEMPTS - 1);
-        assert!(LOCK_STALE > worst, "lock goes stale after {:?} but a run can take {:?}", LOCK_STALE, worst);
         let w = task_xml("C:\\v.exe", "C:\\V", 7, 0);
         let hours: u64 = w.split("<ExecutionTimeLimit>PT").nth(1).and_then(|s| s.split('H').next()).and_then(|h| h.parse().ok()).expect("a limit in hours");
         assert!(Duration::from_secs(hours * 3600) > worst, "Windows would stop the task after {hours} h");
