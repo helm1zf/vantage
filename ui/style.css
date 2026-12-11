@@ -726,7 +726,7 @@ nav a #novaN{color:var(--accent);background:none;font-size:9px}
 .wq b{font:11px var(--mono);width:34px;text-align:right}
 .wa-quota small{font:10px var(--mono);color:var(--muted);padding-left:70px}
 .wa-app{display:flex;justify-content:center;margin:8px 0}
-.wa-app>div{max-width:85%;background:var(--panel);border:1px dashed var(--fieldLine);border-radius:10px;padding:8px 12px;font-size:13px;line-height:1.5}
+.wa-app>div{min-width:0;max-width:85%;overflow-wrap:anywhere;background:var(--panel);border:1px dashed var(--fieldLine);border-radius:10px;padding:8px 12px;font-size:13px;line-height:1.5}
 .wa-item{display:flex;gap:10px;align-items:center;width:100%;border:0;background:transparent;color:var(--ink);text-align:left;padding:9px 10px;border-radius:8px;cursor:pointer;font:13px var(--ui)}
 .wa-item:hover{background:var(--panel)} .wa-item.on{background:var(--field)}
 .wa-it{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}

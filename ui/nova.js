@@ -356,9 +356,16 @@ function novaStatus(c){
   return `<span>typing…</span>`;
 }
 
+function novaCanSignIn(){ return !!(nova.cli && nova.cli.installed && !["blocked", "check_failed"].includes(nova.cli.state)); }
 function novaSetup(){
   const c = nova.cli;
   if (!c) return `<section class="panel nsetup"><div class="empty"><i class="spin"></i> Checking Claude Code…</div></section>`;
+  if (["blocked", "check_failed"].includes(c.state)){
+    const message = c.state === "blocked"
+      ? ft("This computer could not start Claude Code.", "Dieser Computer konnte Claude Code nicht starten.", "Komputer ini tidak bisa menjalankan Claude Code.")
+      : ft("Vantage could not check the Claude Code connection.", "Vantage konnte die Verbindung zu Claude Code nicht prüfen.", "Vantage tidak bisa memeriksa koneksi Claude Code.");
+    return `<section class="panel nsetup"><div class="empty"><b>${esc(message)}</b><br><br><button class="btn primary" data-nw="recheck">${esc(trText("Check again"))}</button></div></section>`;
+  }
   if (!c.installed) return `<section class="panel nsetup"><div class="empty"><b>Connect Claude</b><br>Nova runs on Claude Code, Anthropic's official app for your Claude account. Vantage installs it for you with Anthropic's own installer. You do this once.<br><br>` +
     `<button class="btn primary" data-nw="install"${nova.checking ? " disabled" : ""}>${nova.checking ? "Installing…" : "Install Claude Code"}</button></div></section>`;
   return `<section class="panel nsetup"><div class="empty"><b>Sign in to Claude</b><br>Sign in with your Claude account (Pro or Max) on Claude's own page. Vantage never sees your password or your account.<br><br>` +
@@ -497,36 +504,54 @@ function novaBadge(){ if (typeof dockBadge === "function") dockBadge(); }
 
 async function novaCheck(){
   nova.checking = true;
-  try { nova.cli = await invoke("nova_status"); } catch (e){ nova.cli = {installed:false}; toast(String(e)); }
+  try { nova.cli = await invoke("nova_status"); } catch { nova.cli = {installed:false, state:"check_failed"}; }
   nova.checking = false;
   novaRefresh();
+  if (nova.cli && nova.cli.logged_in && typeof lpResume === "function") lpResume();
 }
 
 async function novaInstall(){
   nova.checking = true; novaRefresh();
   try { await invoke("nova_install"); toast("Claude Code is installed."); }
-  catch (e){ const f = friendlyError(e); dialog({title:"Claude Code could not be installed", text:f !== String(e) ? f : String(e).slice(-600), ok:"Close"}); }
+  catch (e){
+    const message = String((e && e.message) || e || "");
+    const f = /permission denied|access is denied|operation not permitted|os error (?:1|5|13|30)\b|read-only file system/i.test(message)
+      ? ft("This computer did not allow the Claude Code installer to run or write its files. Check your system permissions and try installing again.", "Dieser Computer hat das Ausführen oder Schreiben des Claude-Code-Installationsprogramms verweigert. Prüfe die Systemberechtigungen und versuche die Installation erneut.", "Komputer ini tidak mengizinkan pemasang Claude Code berjalan atau menulis berkasnya. Periksa izin sistem lalu coba pasang lagi.")
+      : friendlyError(e);
+    dialog({title:"Claude Code could not be installed", text:f.slice(-600), ok:"Close"});
+  }
   nova.checking = false; nova.cli = null; novaRefresh();
 }
 
 // Claude Code opens Claude's login page in the browser; this page checks every few seconds until it is done.
-let novaLoginPoll = 0;
-async function novaLogin(){
-  nova.login = null;
-  try { await invoke("nova_login"); } catch (e){ return toast(friendlyError(e)); }
-  toast("Claude's sign-in page opens in your browser.");
-  clearInterval(novaLoginPoll);
-  const until = Date.now() + 5 * 60 * 1000;
-  novaLoginPoll = setInterval(async () => {
-    let s = null; try { s = await invoke("nova_status"); } catch {}
-    if ((s && s.logged_in) || Date.now() > until){
-      clearInterval(novaLoginPoll);
-      if (s){ nova.cli = s; novaRefresh(); }
-      if (s && s.logged_in && typeof lpResume === "function") lpResume();   // a report that waited for sign-in starts now (once)
-      if (!(s && s.logged_in)) toast(ft("Not signed in yet. Press Sign in again when you are ready.", "Noch nicht angemeldet. Drücke erneut auf Anmelden, wenn du so weit bist.", "Belum masuk. Tekan Masuk lagi kalau sudah siap."));
-    }
-  }, 3000);
+let novaLoginAttempt = null;
+async function novaCheckLogin(attempt, finished){
+  let s = null;
+  try { s = await invoke("nova_status"); } catch {}
+  if (novaLoginAttempt !== attempt) return;
+  if (!finished && !(s && s.logged_in) && Date.now() <= attempt.until) return;
+  clearInterval(attempt.timer);
+  novaLoginAttempt = null;
+  if (s){ nova.cli = s; novaRefresh(); }
+  if (s && s.logged_in && typeof lpResume === "function") lpResume();
+  if (!(s && s.logged_in)) toast(ft("Not signed in yet. Press Sign in again when you are ready.", "Noch nicht angemeldet. Drücke erneut auf Anmelden, wenn du so weit bist.", "Belum masuk. Tekan Masuk lagi kalau sudah siap."));
 }
+async function novaLogin(){
+  if (novaLoginAttempt) return;
+  nova.login = null;
+  const attempt = {until:Date.now() + 5 * 60 * 1000, timer:0};
+  novaLoginAttempt = attempt;
+  try { await invoke("nova_login"); } catch (e){
+    if (novaLoginAttempt === attempt){ novaLoginAttempt = null; toast(friendlyError(e)); }
+    return;
+  }
+  if (novaLoginAttempt !== attempt) return;
+  toast("Claude's sign-in page opens in your browser.");
+  attempt.timer = setInterval(() => novaCheckLogin(attempt, false), 3000);
+}
+if (T && T.event) T.event.listen("nova-login-done", () => {
+  if (novaLoginAttempt) novaCheckLogin(novaLoginAttempt, true);
+});
 if (T && T.event) T.event.listen("nova-login", (e) => {
   const url = (String(e.payload || "").match(/https:\/\/\S+/) || [])[0];
   if (url){ nova.login = `If no browser opened: [open Claude's sign-in page](${url})`; novaRefresh(); }
@@ -566,7 +591,8 @@ async function novaQuick(c, msgs, text){
 // (works from any page); `tidy` marks the Inbox tidy-up.
 async function novaSend(say, opts){
   opts = opts || {};
-  const ta = opts.ta || $("novaText"), text = (say !== undefined ? say : ta ? ta.value : "").trim();
+  const ta = opts.ta || $("novaText"), input = say !== undefined ? say : ta ? ta.value : "";
+  const text = input.trim();
   const c = novaChat(opts.chat || nova.chat), st = novaSt(c.id);
   // files attached in the message box go with a message the user typed (not with a button's request)
   const att = say === undefined ? novaAtt(c.id) : [];
@@ -607,6 +633,10 @@ async function novaSend(say, opts){
   catch (e){
     // The previous reply of this chat is still running (the page lost track of it): keep the chat busy, do not show an error.
     if (/Still answering/i.test(String(e))){ st.run.stub = true; st.run.task = {who:"", task:"Still working on your last request…"}; novaRefresh(c.id); return novaWaitIdle(c.id); }
+    if (say === undefined){
+      if (!st.draft) st.draft = input;
+      if (att.length) nova.att[c.id] = [...new Map([...att, ...novaAtt(c.id)].map(file => [file.name, file])).values()];
+    }
     st.run.error = String(e); novaFinish(c.id);
   }
 }

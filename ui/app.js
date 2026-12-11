@@ -1157,8 +1157,7 @@ function drawSched(){
   if (!s){ el.innerHTML = ""; return; }
   if (s.unreadable){ el.innerHTML = `<span class="muted">${ft("Could not read the state of the daily search.", "Der Stand der täglichen Suche ließ sich nicht lesen.", "Status pencarian harian tidak bisa dibaca.")}</span> <button class="btn" data-act="sched-retry">${ft("Check again", "Erneut prüfen", "Periksa lagi")}</button>`; return; }
   if (!s.supported){ el.innerHTML = `<span class="muted">${ft("A daily search needs macOS or Windows.", "Die tägliche Suche braucht macOS oder Windows.", "Pencarian harian butuh macOS atau Windows.")}</span>`; return; }
-  const refusedNow = SCHED_REFUSED && !s.registered;
-  const time = (refusedNow && SCHED_TIME) || s.time || (prefs.sched && prefs.sched.time) || "07:00";
+  const time = (!s.registered && SCHED_TIME) || s.time || (prefs.sched && prefs.sched.time) || "07:00";
   let st;
   if (!s.registered) st = ft("Off. Turn it on and Vantage searches by itself every day, even when it is closed.", "Aus. Schalte es ein, und Vantage sucht jeden Tag von selbst, auch wenn es geschlossen ist.", "Mati. Nyalakan dan Vantage mencari sendiri tiap hari, bahkan saat tertutup.");
   else {
@@ -1166,9 +1165,10 @@ function drawSched(){
     if (s.last_end && s.last_ok) st += " · " + ft("Last: ", "Zuletzt: ", "Terakhir: ") + esc(schedWhen(s.last_end));
     if (s.last_end && !s.last_ok) st += ` · <b class="warn-t">${ft("Last run failed: ", "Letzter Lauf fehlgeschlagen: ", "Terakhir gagal: ")}${esc(s.last_error || "")}</b> <button class="btn" data-act="retry">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>`;
   }
-  const refused = !s.registered && (SCHED_REFUSED || !!s.reason);
-  const canRetry = refusedNow ? SCHED_CAN_RETRY : s.can_retry !== false;
-  const why = refused ? `<div class="warn-t">${ft("Could not turn the daily search on.", "Die tägliche Suche konnte nicht eingeschaltet werden.", "Pencarian harian tidak bisa dinyalakan.")} ${esc(SCHED_REASON || s.reason || "")}${canRetry ? ` <button class="btn" data-act="sched-on">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>` : ""}</div>` : "";
+  const reason = SCHED_REASON || s.reason || (!s.last_end && s.last_error) || "";
+  const canRetry = SCHED_REFUSED ? SCHED_CAN_RETRY : s.can_retry !== false;
+  const refusalLabel = s.registered ? "" : ft("Could not turn the daily search on.", "Die tägliche Suche konnte nicht eingeschaltet werden.", "Pencarian harian tidak bisa dinyalakan.");
+  const why = SCHED_REFUSED || reason ? `<div class="warn-t">${esc([refusalLabel, reason].filter(Boolean).join(" "))}${canRetry ? ` <button class="btn" data-act="sched-on">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>` : ""}</div>` : "";
   el.innerHTML = why + `<button class="sw${s.registered ? " on" : ""}" role="switch" aria-checked="${!!s.registered}" aria-label="${ft("Daily search", "Tägliche Suche", "Pencarian harian")}"></button>
     <b>${ft("Search every day at", "Täglich suchen um", "Cari tiap hari pukul")}</b><input type="time" id="schT" value="${esc(time)}"><span class="muted">${st}</span>`;
 }
@@ -1179,12 +1179,12 @@ async function schedSet(on, time){
   try {
     const r = await invoke("sched_set", {root: folder, on, time});
     if (r) SCHED = r;
-    SCHED_REFUSED = !!(on && r && r.registered === false);
+    SCHED_REFUSED = !!(on && r && (!r.registered || r.reason));
     SCHED_REASON = SCHED_REFUSED ? String(r.reason || "") : "";
     SCHED_CAN_RETRY = SCHED_REFUSED && r.can_retry !== false;
-    SCHED_TIME = SCHED_REFUSED && r.time ? String(r.time) : "";
-    savePref("sched", {on: !!(SCHED && SCHED.registered), time});
-  } catch (e){ SCHED_REFUSED = true; SCHED_REASON = String(e || ""); SCHED_CAN_RETRY = true; SCHED_TIME = ""; }
+    SCHED_TIME = SCHED_REFUSED ? (!r.registered && r.time) || time : "";
+    savePref("sched", {on: !!(SCHED && SCHED.registered), time: SCHED && SCHED.registered && SCHED.time ? SCHED.time : time});
+  } catch (e){ SCHED_REFUSED = true; SCHED_REASON = String(e || ""); SCHED_CAN_RETRY = !!on; SCHED_TIME = on ? time : ""; }
   await loadSched();
 }
 function laporanPage(d){
@@ -1415,7 +1415,7 @@ function lpShowRun(){
   el.classList.toggle("late", !r && (!!state.lpLate || !!state.lpErr));
   if (r && r.phase === "login"){
     el.hidden = false;
-    el.innerHTML = `<span class="lp-rt">${trText("Waiting for sign-in. The search starts after you sign in.")}</span><button class="btn" id="btnLpSignIn">${trText("Sign in to Nova")}</button><button class="linkbtn" id="btnLpCancel">${trText("Stop waiting")}</button>`;
+    el.innerHTML = `<span class="lp-rt">${trText("Waiting for sign-in. The search starts after you sign in.")}</span><button class="btn" id="btnLpSignIn">${trText(novaCanSignIn() ? "Sign in to Nova" : "Connect Claude")}</button><button class="linkbtn" id="btnLpCancel">${trText("Stop waiting")}</button>`;
   } else if (r && r.phase === "done"){   // Sinta answered; the report appears when the list changes (lpWatch)
     el.hidden = false;
     el.innerHTML = `<span class="lp-rt">Sinta has finished. Waiting for the new report…</span><button class="linkbtn" id="btnLpCancel">Stop waiting</button>`;
@@ -1966,11 +1966,14 @@ $("view").onclick = (e) => {
   if (rtab){ state.rtab = rtab.dataset.rtab; render(); return; }
   if (e.target.closest("#lpSched .sw")){ const t = ($("schT") || {}).value || "07:00"; return schedSet(!(SCHED && SCHED.registered), t); }
   if (e.target.closest('#lpSched [data-act="retry"]')) return runReport();
-  if (e.target.closest('#lpSched [data-act="sched-on"]')) return schedSet(true, ($("schT") || {}).value || "07:00");
+  if (e.target.closest('#lpSched [data-act="sched-on"]')) return schedSet(true, SCHED_TIME || ($("schT") || {}).value || "07:00");
   if (e.target.closest('#lpSched [data-act="sched-retry"]')) return loadSched();
   if (e.target.closest("#btnLpRun")) return runReport();
   if (e.target.closest("#btnLpCancel")) return lpStop();
-  if (e.target.closest("#btnLpSignIn")) return novaLogin();
+  if (e.target.closest("#btnLpSignIn")){
+    if (novaCanSignIn()) return novaLogin();
+    goView("dash"); return dockOpen("nova");
+  }
   if (e.target.closest("#btnLpRetry")) return runReport();
   const bc = e.target.closest(".card[data-id]");
   if (bc && !e.target.closest("button") && Date.now() - (state.dragEnd || 0) > 400){ openApp(bc.dataset.id); return; }
