@@ -1133,6 +1133,7 @@ async function loadSched(){
   if (!invoke || !folder){ SCHED = null; return drawSched(); }
   try { SCHED = await invoke("sched_status", {root: folder}); } catch (e) { SCHED = {supported:true, unreadable:true}; }
   drawSched();
+  if (SCHED_RUN.started && !SCHED_WATCH) watchSched();   // back on the page while a retry waits: keep following it
 }
 // Before 0.9.2 the daily search was a timer inside the app. Whoever had it switched on gets the real task of the OS now,
 // at start-up, without having to open this page.
@@ -1163,7 +1164,7 @@ function drawSched(){
   else {
     st = ft("Next: ", "Nächster Lauf: ", "Berikutnya: ") + `<b>${esc(s.next ? schedWhen(s.next) : time)}</b>`;
     if (s.last_end && s.last_ok) st += " · " + ft("Last: ", "Zuletzt: ", "Terakhir: ") + esc(schedWhen(s.last_end));
-    if (s.last_end && !s.last_ok) st += ` · <b class="warn-t">${ft("Last run failed: ", "Letzter Lauf fehlgeschlagen: ", "Terakhir gagal: ")}${esc(typeof novaBackendMsg === "function" ? novaBackendMsg(s.last_error || "") : (s.last_error || ""))}</b> ${SCHED_RUN.reason && !SCHED_RUN.retry || s.running ? "" : `<button class="btn" data-act="retry">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>`}`;
+    if (s.last_end && !s.last_ok) st += ` · <b class="warn-t">${ft("Last run failed: ", "Letzter Lauf fehlgeschlagen: ", "Terakhir gagal: ")}${esc(typeof novaBackendMsg === "function" ? novaBackendMsg(s.last_error || "") : (s.last_error || ""))}</b> ${SCHED_RUN.busy || SCHED_RUN.started || SCHED_RUN.reason && !SCHED_RUN.retry || s.running ? "" : `<button class="btn" data-act="retry">${ft("Try again", "Erneut versuchen", "Coba lagi")}</button>`}`;
   }
   const reason = SCHED_REASON || s.reason || (!s.last_end && s.last_error) || "";
   const canRetry = SCHED_REFUSED ? SCHED_CAN_RETRY : s.can_retry !== false;
@@ -1189,20 +1190,38 @@ async function schedSet(on, time){
 }
 // A failed run: "Try again" starts the scheduler's run again in the background (sched_run_now). The run writes its result to the state file,
 // which the page reads with sched_status. If the retry cannot start, the old failure stays on the card with the new reason. Nothing here opens the chat.
-let SCHED_RUN = {started: false, from: 0, reason: "", retry: false};
-const SCHED_RUN_NONE = () => ({started: false, from: 0, reason: "", retry: false});
+// busy: the request is going; started: the run began and the card waits for its new result; reason/retry: a retry that could not start.
+const SCHED_RUN_IDLE = () => ({busy: false, started: false, from: 0, reason: "", retry: false});
+let SCHED_RUN = SCHED_RUN_IDLE(), SCHED_WATCH = null, SCHED_WATCH_TICKS = 0;
 async function schedRunNow(){
+  if (SCHED_RUN.busy || SCHED_RUN.started || (SCHED && SCHED.running)) return;   // a second click while a request or a run is going does nothing
+  SCHED_RUN = {...SCHED_RUN_IDLE(), busy: true}; drawSched();
   let r = null;
   try { r = await invoke("sched_run_now", {root: folder}); } catch (e) { r = null; }   // an older app has no such command: the retry reports that it could not start
-  if (r && r.started){ SCHED_RUN = {started: true, from: SCHED ? SCHED.last_end || 0 : 0, reason: "", retry: false}; return loadSched(); }
-  SCHED_RUN = {started: false, from: 0, reason: [ft("The retry could not start.", "Der erneute Versuch konnte nicht starten.", "Percobaan ulang tidak bisa dimulai."), r && r.reason ? String(r.reason) : ""].filter(Boolean).join(" "), retry: !r || r.can_retry !== false};
+  if (r && r.started){
+    SCHED_RUN = {...SCHED_RUN_IDLE(), started: true, from: SCHED ? SCHED.last_end || 0 : 0};
+    watchSched(); return loadSched();
+  }
+  SCHED_RUN = {...SCHED_RUN_IDLE(), reason: [ft("The retry could not start.", "Der erneute Versuch konnte nicht starten.", "Percobaan ulang tidak bisa dimulai."), r && r.reason ? String(r.reason) : ""].filter(Boolean).join(" "), retry: !r || r.can_retry !== false};
   drawSched();
 }
-// The note under the card: a started retry says where to look; a retry that could not start shows its reason. A finished run (new last_end) clears the note.
+// While a started retry is on the open report page, sched_status is read every 5 seconds, at most 60 times. It stops when the page is left,
+// when the new result has arrived (schedRunNote clears SCHED_RUN.started then), or after 5 minutes. Nothing is shown as a success before that.
+function watchSched(){
+  clearInterval(SCHED_WATCH); SCHED_WATCH_TICKS = 0;
+  SCHED_WATCH = setInterval(async () => {
+    const leave = state.view !== "laporan" || !$("lpSched");
+    if (leave || !SCHED_RUN.started || ++SCHED_WATCH_TICKS > 60){ clearInterval(SCHED_WATCH); SCHED_WATCH = null; return; }
+    await loadSched();
+  }, 5000);
+}
+// The note under the card: progress while the request or the run is going; a retry that could not start shows its reason and the old failure stays above it.
+// A finished run (new last_end) clears the started state, so the card shows the real new status.
 function schedRunNote(){
   if (SCHED && SCHED.running) return `<div class="muted">${ft("A run is going on now. Try again when it has finished.", "Ein Lauf läuft gerade. Versuch es erneut, wenn er fertig ist.", "Ada laporan yang sedang berjalan. Coba lagi setelah selesai.")}</div>`;
-  if (SCHED_RUN.started && SCHED && (SCHED.last_end || 0) !== SCHED_RUN.from) SCHED_RUN = SCHED_RUN_NONE();
-  if (SCHED_RUN.started) return `<div class="muted">${ft("The retry started in the background. Reopen this page in a few minutes to see the result.", "Der erneute Versuch läuft im Hintergrund. Öffne diese Seite in ein paar Minuten erneut, um das Ergebnis zu sehen.", "Percobaan ulang berjalan di latar belakang. Buka halaman ini lagi beberapa menit lagi untuk melihat hasilnya.")}</div>`;
+  if (SCHED_RUN.busy) return `<div class="muted">${ft("Starting the retry…", "Der erneute Versuch startet…", "Percobaan ulang sedang dimulai…")}</div>`;
+  if (SCHED_RUN.started && SCHED && (SCHED.last_end || 0) !== SCHED_RUN.from){ SCHED_RUN = SCHED_RUN_IDLE(); clearInterval(SCHED_WATCH); SCHED_WATCH = null; }
+  if (SCHED_RUN.started) return `<div class="muted">${ft("The retry is running in the background. The result shows here when it is ready.", "Der erneute Versuch läuft im Hintergrund. Das Ergebnis erscheint hier, sobald es fertig ist.", "Percobaan ulang berjalan di latar belakang. Hasilnya muncul di sini begitu selesai.")}</div>`;
   return SCHED_RUN.reason ? `<div class="warn-t">${esc(SCHED_RUN.reason)}</div>` : "";
 }
 function laporanPage(d){

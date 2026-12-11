@@ -145,12 +145,12 @@ async function open(extra){
  t(runCalls===1&&setCalls===0,'Try again calls sched_run_now once and does not re-register the task (run '+runCalls+', set '+setCalls+')');
  t(await sent(p)===before,'Try again sends nothing to Nova and opens no chat');
  sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
- t(/started in the background/.test(sl)&&/Sinta crashed/.test(sl),'a started retry says so and keeps the old failure until the run writes its result: "'+sl.slice(0,120)+'"');
+ t(/running in the background/.test(sl)&&/Sinta crashed/.test(sl),'a started retry says so and keeps the old failure until the run writes its result: "'+sl.slice(0,120)+'"');
  await p.evaluate(()=>{ window.__extra.sched_status={supported:true,registered:true,time:'07:00',last_end:1999000100,last_ok:true}; });
  await p.click('nav a[data-view="dash"]'); await p.waitForTimeout(300);
  await p.click('nav a[data-view="laporan"]'); await p.waitForTimeout(700);
  sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
- t(!/Last run failed/.test(sl)&&!/started in the background/.test(sl),'reopening the page reads sched_status and shows the finished run, without the failure: "'+sl.slice(0,100)+'"');
+ t(!/Last run failed/.test(sl)&&!/running in the background/.test(sl),'reopening the page reads sched_status and shows the finished run, without the failure: "'+sl.slice(0,100)+'"');
  await p.close(); await r.b.close();
 
  // 17. a retry that cannot start (the app refuses, or an older app has no sched_run_now): the old failure stays, the reason shows, Try again stays, nothing opens
@@ -174,6 +174,31 @@ async function open(extra){
  r=await open({nova_status:{installed:true,logged_in:true},sched_status:{...failing,running:true}}); p=r.p;
  sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
  t(/A run is going on now/.test(sl)&&!(await p.evaluate(()=>!!document.querySelector('#lpSched [data-act="retry"]'))),'a running scheduler offers no Try again and says a run is going on');
+ await p.close(); await r.b.close();
+
+ // 20. retry -> running -> new result on the report page that stays open (no reopen): a double click starts one request, the page reads sched_status while
+ // the run goes on and shows the new result by itself, leaving the page stops the reading, and nothing opens a chat or sends to Nova
+ r=await open({nova_status:{installed:true,logged_in:true},sched_status:failing,sched_run_now:{started:true}}); p=r.p;
+ before=await sent(p);
+ await p.evaluate(()=>{ const b=document.querySelector('#lpSched [data-act="retry"]'); if(b){ b.click(); b.click(); } });
+ await p.waitForTimeout(400);
+ const dblCalls=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_run_now').length);
+ t(dblCalls===1,'a double click starts one retry request (sched_run_now called '+dblCalls+' time(s))');
+ t(!(await p.evaluate(()=>!!document.querySelector('#lpSched [data-act="retry"]'))),'while the retry is going on, Try again is not offered');
+ await p.evaluate(()=>{ window.__extra.sched_status={supported:true,registered:true,time:'07:00',last_end:1999000000,last_ok:false,last_error:'Sinta crashed: disk unavailable',running:true}; });
+ await p.waitForTimeout(5800);
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(/A run is going on now/.test(sl),'the open card shows the run as going on, without a reopen: "'+sl.slice(0,120)+'"');
+ await p.click('nav a[data-view="dash"]'); await p.waitForTimeout(300);
+ const c1=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_status').length);
+ await p.waitForTimeout(5800);
+ const c2=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_status').length);
+ t(c1===c2,'leaving the report page stops reading sched_status ('+c1+' then '+c2+')');
+ await p.evaluate(()=>{ window.__extra.sched_status={supported:true,registered:true,time:'07:00',last_end:1999000100,last_ok:true,running:false}; });
+ await p.click('nav a[data-view="laporan"]'); await p.waitForTimeout(5800);
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(!/Last run failed/.test(sl)&&!/going on|in the background/.test(sl),'the new result shows on its own when the page is back, with no failure or progress left: "'+sl.slice(0,100)+'"');
+ t(await sent(p)===before,'the retry sent nothing to Nova and opened no chat');
  await p.close(); await r.b.close();
 
  console.log(bad?('FAILED '+bad+' (passed '+ok+')'):('report_run: all '+ok+' checks passed')); process.exit(bad?1:0);
