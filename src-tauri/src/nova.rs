@@ -231,66 +231,94 @@ pub(crate) fn script_dir_hint(work: &Path, root: &Path) -> String {
 // and commands the user approved in a chat card (extra_allowed). Measured with the real CLI (permission mode "default"): a bare
 // `Bash` rule ran anything, and `acceptEdits` approved `touch`/`mkdir`-style commands with no rule at all.
 const ALLOWED: &[&str] = &["Read", "Write", "Edit", "Glob", "Grep", "Task", "Agent", "TodoWrite", "WebSearch", "WebFetch"];
-// The one standing shell rule: `python3`/`python` running a script from the kit's script folder (the path the app gives the agent).
-// A chained command (`&&`, `;`, `|`) does not match a prefix rule with a space-star at its end, and the probe showed it refused as a whole.
-// The kit scripts the agents may run, by exact file name. Each gets its own rules; any other script in the folder gets none.
-pub(crate) const KIT_SCRIPTS: &[&str] = &[
-    "check_links.py", "check_facts.py", "check_keywords.py", "build_cv.py", "build_cover_letter.py", "export_pdf.py",
-    "build_laporan_pagi.py", "check_report.py", "build_analisis.py",
-];
+// The kit's script inventory: the one source of truth for which scripts the agents may run (kit/_TEMPLATE/--settings/scripts/script_inventory.json).
+// Only "chat" scripts get a shell rule. "dev" and "lib" scripts get none, so they are refused.
+const INVENTORY: &str = include_str!("../../kit/_TEMPLATE/--settings/scripts/script_inventory.json");
 
-// The kit scripts that really are in the kit folder: regular files (not links), whose real place is inside that folder.
-// A link from the kit folder to a file elsewhere gets no rule, so the rule can never run a file outside the kit.
-pub(crate) fn present_kit_scripts(root: &Path) -> Vec<&'static str> {
-    let dir = root.join("--settings").join("scripts");
-    let Ok(real_dir) = fs::canonicalize(&dir) else { return vec![] };
-    KIT_SCRIPTS.iter().copied().filter(|name| {
-        let p = dir.join(name);
+// (where the script lives, its file name, its class) for each entry of the inventory.
+fn inventory() -> Vec<(String, String, String)> {
+    let v: serde_json::Value = serde_json::from_str(INVENTORY).unwrap_or(serde_json::Value::Null);
+    v["skrip"].as_array().map(|list| list.iter().filter_map(|e| Some((
+        e["lokasi"].as_str()?.to_string(), e["nama"].as_str()?.to_string(), e["kelas"].as_str()?.to_string(),
+    ))).collect()).unwrap_or_default()
+}
+
+// The chat scripts as paths relative to the user's folder, e.g. `--settings/scripts/check_links.py`. Anything that is not a plain relative path is dropped.
+pub(crate) fn chat_scripts() -> Vec<String> {
+    inventory().into_iter()
+        .filter(|(_, _, kelas)| kelas == "chat")
+        .map(|(lokasi, nama, _)| format!("{lokasi}/{nama}"))
+        .filter(|p| !p.starts_with('/') && !p.contains("..") && !p.contains('\\') && !p.contains(':'))
+        .collect()
+}
+
+// The chat scripts that really are in the user's folder: regular files (not links) whose real place is inside that folder.
+// A link from the folder to a file elsewhere gets no rule, so a rule can never run a file outside the folder.
+pub(crate) fn present_kit_scripts(root: &Path) -> Vec<String> {
+    let Ok(real_root) = fs::canonicalize(root) else { return vec![] };
+    chat_scripts().into_iter().filter(|rel| {
+        let p = root.join(rel);
         fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
-            && fs::canonicalize(&p).is_ok_and(|real| real.starts_with(&real_dir))
+            && fs::canonicalize(&p).is_ok_and(|real| real.starts_with(&real_root))
     }).collect()
 }
 
-// Rules for the named kit scripts in `present`, for the folder `sp` (the form the agent is told, see script_dir_hint).
-// Each script gets the exact command, and the command with arguments after it, under python3 and python, bare and quoted.
+// The exact command forms for one script path: python3 and python, bare and quoted, alone and with arguments after it.
+fn push_forms(rules: &mut Vec<String>, path: &str) {
+    for py in ["python3", "python"] {
+        for q in ["", "\"", "'"] {
+            let p = format!("{q}{path}{q}");
+            rules.push(format!("Bash({py} {p})"));
+            rules.push(format!("Bash({py} {p} *)"));
+        }
+    }
+}
+
+// Rules for the chat scripts in `present`, for the folder form `sp` (the form the agent is told, see script_dir_hint, e.g. `./Folder/--settings/scripts/`).
+// A script outside --settings/scripts (build_tracker in 02_workflow/03_Tracker) keeps its own path, read from the same folder prefix.
 // A folder name with spaces is written exactly, quoted as the agent quotes it. A name with brackets or quotes cannot be written into a
 // rule (brackets end the rule, quotes change the command text), and a wildcard there matched deeper folders in the probe, so such a
 // folder gets no script rules at all: the kit scripts do not run there until the folder is renamed.
-pub(crate) fn script_rules(sp: &str, present: &[&str]) -> Vec<String> {
+pub(crate) fn script_rules(sp: &str, present: &[String]) -> Vec<String> {
     let well_formed = sp.starts_with("./") && sp.ends_with("/--settings/scripts/") && sp.len() <= 200 && !sp.contains("..");
     if !well_formed || sp.chars().any(|c| "`$;&|<>*\\\n\r\0()'\"".contains(c)) { return vec![]; }
-    let folder = sp;
+    let folder = &sp[..sp.len() - "--settings/scripts/".len()];
+    let chat = chat_scripts();
     let mut rules = vec![];
-    for name in KIT_SCRIPTS.iter().filter(|n| present.contains(n)) {
-        for py in ["python3", "python"] {
-            for q in ["", "\"", "'"] {
-                let path = format!("{q}{folder}{name}{q}");
-                rules.push(format!("Bash({py} {path})"));
-                rules.push(format!("Bash({py} {path} *)"));
-            }
-        }
-    }
+    for rel in present.iter().filter(|r| chat.contains(r)) { push_forms(&mut rules, &format!("{folder}{rel}")); }
     rules
 }
+
+// The same rules with the folder's full path, which the chat note gives the agent ("always use this full path"). Only for a path that
+// no rule can hold badly (the same characters as script_rules refuses); a Windows path gets none, and the relative form is used there.
+pub(crate) fn absolute_script_rules(root: &Path, present: &[String]) -> Vec<String> {
+    let base = root.to_string_lossy().to_string();
+    if !base.starts_with('/') || base.len() > 200 || base.contains("..") || base.chars().any(|c| "`$;&|<>*\\\n\r\0()'\"".contains(c)) { return vec![]; }
+    let chat = chat_scripts();
+    let mut rules = vec![];
+    for rel in present.iter().filter(|r| chat.contains(r)) { push_forms(&mut rules, &format!("{base}/{rel}")); }
+    rules
+}
+
 // The one thing that stays refused: commands that ask for the administrator password. Nothing in a job search needs them.
 const DENIED: &[&str] = &["Bash(sudo *)"];
 
-// Commands the user approved in a chat card ("Allow once / Always allow"), passed on as exact `Bash(<command>)` rules.
-// Only single shell commands; anything that deletes, formats or needs admin rights is never allowed this way
-// (deleting goes through the app's own Trash).
-const NEVER_ALLOW: &[&str] = &["rm", "rmdir", "del", "erase", "rd", "format", "sudo", "su", "dd", "mkfs", "shutdown", "reboot", "diskpart", "chmod", "chown", "reg", "sc", "net", "powershell", "pwsh", "cmd"];
-fn extra_rule_ok(p: &str) -> bool {
-    let Some(inner) = p.strip_prefix("Bash(").and_then(|x| x.strip_suffix(')')) else { return false };
-    let inner = inner.trim();
-    if inner.is_empty() || inner.len() > 300 || inner.contains('\n') || inner.contains('\r') || inner.contains('\0') { return false; }
-    // One plain command: no chaining, pipes, redirects or substitution (a rule for `ls` must not also run `rm`).
-    if ["&&", "||", ";", "|", ">", "<", "`", "$(", "&"].iter().any(|op| inner.contains(op)) { return false; }
-    let words: Vec<String> = inner.split_whitespace().map(|w| w.to_lowercase()).collect();
-    let first = words.first().cloned().unwrap_or_default();
-    let first = first.rsplit(['/', '\\']).next().unwrap_or("").trim_end_matches(".exe").to_string();
-    if NEVER_ALLOW.contains(&first.as_str()) { return false; }
-    // Code typed into the command line is never approved.
-    !(first.starts_with("python") && words.iter().skip(1).any(|w| w == "-c"))
+// Writes the agents may never make: the kit's script folder and Claude's own folder (a written script could then be run), and each
+// chat script's file (an allowed script could be overwritten). Deny rules win over the bare Write and Edit allow.
+pub(crate) fn write_denials(present: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = ["**/--settings/**", "**/.claude/**"].iter()
+        .flat_map(|p| [format!("Write({p})"), format!("Edit({p})")]).collect();
+    for rel in present {
+        out.push(format!("Write(**/{rel})"));
+        out.push(format!("Edit(**/{rel})"));
+    }
+    out
+}
+
+// Commands approved in a chat card pass only when they are exactly one of the kit's own script rules. Any other command is refused,
+// so a card can never widen the shell rules (no free-form Bash, no node, sh -c, env, find -delete and so on).
+pub(crate) fn approved_rules(extra: &[String], scripts: &[String]) -> Vec<String> {
+    extra.iter().filter(|p| scripts.contains(p)).take(40).cloned().collect()
 }
 
 // The active profile, as the app itself knows it: the exact absolute path (never only the name, since two profiles can share one)
@@ -312,7 +340,9 @@ When the user asks you to fix something, diagnose first and report what is missi
 Never use sudo. Ask before deleting something the user made.";
 // The one place that decides how Vantage starts Claude Code, for chat replies and for the scheduled Morning Report.
 pub(crate) fn cli_command(bin: &Path, work: &Path, root: &Path, note: &str, model: &str, extra_allowed: &[String]) -> Command {
-    let scripts = script_rules(&script_dir_hint(work, root), &present_kit_scripts(root));
+    let present = present_kit_scripts(root);
+    let scripts: Vec<String> = script_rules(&script_dir_hint(work, root), &present).into_iter()
+        .chain(absolute_script_rules(root, &present)).collect();
     // No settings source is loaded (see --setting-sources below), so the folder's CLAUDE.md is passed in here as instructions.
     let claude_md = fs::read_to_string(work.join("CLAUDE.md")).unwrap_or_default();
     let note = if claude_md.trim().is_empty() { note.to_string() } else { format!("{note}\n\n----- CLAUDE.md -----\n{claude_md}") };
@@ -333,9 +363,9 @@ pub(crate) fn cli_command(bin: &Path, work: &Path, root: &Path, note: &str, mode
         .args(["--setting-sources", ""])
         .args(["--model", model])
         .arg("--allowedTools").args(ALLOWED)
-        .args(scripts)
-        .args(extra_allowed.iter().filter(|p| extra_rule_ok(p)).take(40))
-        .arg("--disallowedTools").args(DENIED);
+        .args(&scripts)
+        .args(approved_rules(extra_allowed, &scripts))
+        .arg("--disallowedTools").args(DENIED).args(write_denials(&present));
     cmd
 }
 
@@ -960,14 +990,14 @@ mod tests {
     }
 
     #[test]
-    fn approval_rules_refuse_destructive_commands() {
-        assert!(extra_rule_ok("Bash(python3 ./--settings/scripts/doctor.py)"));
-        assert!(extra_rule_ok("Bash(cd ./Master_CV)"));
-        for bad in ["Bash(rm -rf x)", "Bash(sudo ls)", "Bash(C:\\Windows\\System32\\cmd.exe /c dir)", "Bash(powershell -c x)", "Bash()", "python3 x"] {
-            assert!(!extra_rule_ok(bad), "{bad}");
-        }
-        assert!(!extra_rule_ok(&format!("Bash({})", "x".repeat(301))));
-        assert!(!extra_rule_ok("Bash(ls\nrm x)"));
+    fn a_chat_approval_passes_only_an_exact_kit_script_rule() {
+        let scripts = script_rules("./--settings/scripts/", &chat_scripts());
+        let asked = [
+            "Bash(python3 ./--settings/scripts/check_links.py)", "Bash(python3 ./--settings/scripts/check_links.py *)",
+            "Bash(rm -rf x)", "Bash(ls Master_CV)", "Bash(node x.js)", "Bash(python3 ./--settings/scripts/backup_user.py)",
+            "Bash(python3 -c print(1))", "Bash(python3 ./--settings/scripts/check_links.py && rm x)", "Bash(*)",
+        ].map(String::from);
+        assert_eq!(approved_rules(&asked, &scripts), vec!["Bash(python3 ./--settings/scripts/check_links.py)".to_string(), "Bash(python3 ./--settings/scripts/check_links.py *)".to_string()]);
     }
 
     #[test]
@@ -1086,7 +1116,7 @@ mod tests {
             assert!(allowed.contains(&bare.to_string()), "{bare} must stay allowed");
         }
         assert!(!allowed.iter().any(|r| r == "Bash"), "a bare Bash rule must never come back: {allowed:?}");
-        assert_eq!(after(&args, "--disallowedTools"), vec!["Bash(sudo *)".to_string()], "sudo stays refused");
+        assert!(after(&args, "--disallowedTools").contains(&"Bash(sudo *)".to_string()), "sudo stays refused");
         // Bash stays in the tool list so the model can ask; the allow list decides what runs.
         assert!(after(&args, "--tools").contains(&"Bash".to_string()));
         assert_eq!(after(&args, "--permission-mode"), vec!["default".to_string()]);
@@ -1101,34 +1131,71 @@ mod tests {
 
     #[test]
     fn the_standing_shell_rules_name_each_kit_script_exactly() {
-        let rules = script_rules("./--settings/scripts/", KIT_SCRIPTS);
-        // 9 scripts x (python3, python) x (bare, ", ') x (command alone, command with arguments) = 108
-        assert_eq!(rules.len(), KIT_SCRIPTS.len() * 2 * 3 * 2);
+        let chat = chat_scripts();
+        let rules = script_rules("./--settings/scripts/", &chat);
+        // Each chat script x (python3, python) x (bare, ", ') x (command alone, command with arguments)
+        assert_eq!(rules.len(), chat.len() * 2 * 3 * 2);
         for want in ["Bash(python3 ./--settings/scripts/check_links.py)", "Bash(python3 ./--settings/scripts/check_links.py *)",
-                     "Bash(python ./--settings/scripts/check_report.py *)", "Bash(python3 \"./--settings/scripts/build_cv.py\" *)"] {
+                     "Bash(python ./--settings/scripts/check_report.py *)", "Bash(python3 \"./--settings/scripts/build_cv.py\" *)",
+                     "Bash(python3 ./02_workflow/03_Tracker/build_tracker.py)"] {
             assert!(rules.iter().any(|r| r == want), "missing {want}");
         }
-        // No rule for a script the list does not name, and no wildcard over the script name.
-        assert!(!rules.iter().any(|r| r.contains("add_application") || r.contains("answer_report") || r.contains("scripts/*")), "{rules:?}");
-        let args = cli_args(&[]);
-        let allowed = after(&args, "--allowedTools");
-        // The rules only come from the kit's own folder, so a folder with none of the named scripts gets none.
-        assert!(!allowed.iter().any(|r| r.contains("check_links.py")), "{allowed:?}");
+        // No wildcard over the folder or the script name.
+        assert!(!rules.iter().any(|r| r.contains("scripts/*") || r.contains("*/")), "{rules:?}");
         // A script folder that is not the kit's shape, or that tries to smuggle a second command, gets no rule.
         for bad in ["/abs/scripts/", "./a/../../etc/", "./x; rm -rf /", "./x$(id)/", "./x`id`/", "./x\"/", "./x*/", "./x"] {
-            assert!(script_rules(bad, KIT_SCRIPTS).is_empty(), "no rule for {bad:?}");
+            assert!(script_rules(bad, &chat).is_empty(), "no rule for {bad:?}");
         }
         // The `..` path form never gets a rule, even with a valid-looking script name at its end.
-        assert!(script_rules("./--settings/../--settings/scripts/", KIT_SCRIPTS).is_empty());
+        assert!(script_rules("./--settings/../--settings/scripts/", &chat).is_empty());
         // A folder with spaces (and umlauts) is written exactly, with the quoted spellings too; no wildcard anywhere.
-        let spaced = script_rules("./Helmi M\u{fc}ller/--settings/scripts/", KIT_SCRIPTS);
-        assert_eq!(spaced.len(), KIT_SCRIPTS.len() * 2 * 3 * 2);
+        let spaced = script_rules("./Helmi M\u{fc}ller/--settings/scripts/", &chat);
+        assert_eq!(spaced.len(), chat.len() * 2 * 3 * 2);
         assert!(spaced.iter().any(|r| r == "Bash(python3 \"./Helmi M\u{fc}ller/--settings/scripts/check_links.py\")"), "{spaced:?}");
         assert!(spaced.iter().all(|r| !r.contains("*/")), "no folder wildcard: {spaced:?}");
         // Brackets or quotes in the folder name cannot be written into a rule, and a wildcard would match deeper folders: no rule.
         for name in ["Helmi (Mu) 1", "O'Brien", "Anna \"Ann\" B"] {
-            assert!(script_rules(&format!("./{name}/--settings/scripts/"), KIT_SCRIPTS).is_empty(), "{name}");
+            assert!(script_rules(&format!("./{name}/--settings/scripts/"), &chat).is_empty(), "{name}");
         }
+    }
+
+    #[test]
+    fn the_inventory_call_forms_are_the_rules_and_dev_scripts_get_none() {
+        // One source of truth: every chat script's SOP call form (bentuk) is an exact rule, and every dev or lib script has no rule.
+        let rules = script_rules("./--settings/scripts/", &chat_scripts());
+        let mut seen_chat = 0;
+        for (lokasi, nama, kelas) in inventory() {
+            let rel = format!("{lokasi}/{nama}");
+            if kelas == "chat" {
+                seen_chat += 1;
+                assert!(rules.contains(&format!("Bash(python3 ./{rel})")), "no rule for chat script {rel}");
+                // The SOP form, minus the `python3 ` and the arguments, must be that same path.
+                let bentuk = serde_json::from_str::<serde_json::Value>(INVENTORY).unwrap()["skrip"].as_array().unwrap().iter()
+                    .find(|e| e["nama"] == nama.as_str()).unwrap()["bentuk"].as_array().cloned().unwrap_or_default();
+                for form in bentuk.iter().filter_map(|b| b.as_str()) {
+                    let token = form.split_whitespace().nth(1).unwrap_or_default().trim_start_matches("./");
+                    assert_eq!(token, rel, "SOP call form {form:?} is not the rule path");
+                }
+            } else {
+                assert!(!rules.iter().any(|r| r.contains(&format!("/{nama}"))), "{kelas} script {nama} must have no rule");
+            }
+        }
+        assert_eq!(seen_chat, 23, "the inventory lists 23 chat scripts");
+    }
+
+    #[test]
+    fn the_agents_cannot_write_the_scripts_they_run() {
+        let root = scratch_kit("writes");
+        let r = root.to_string_lossy().to_string();
+        let args = cli_args_for(&r, &r, &[]);
+        let denied = after(&args, "--disallowedTools");
+        for want in ["Write(**/--settings/**)", "Edit(**/--settings/**)", "Write(**/.claude/**)", "Edit(**/.claude/**)",
+                     "Write(**/02_workflow/03_Tracker/build_tracker.py)", "Edit(**/--settings/scripts/check_links.py)"] {
+            assert!(denied.iter().any(|d| d == want), "missing {want} in {denied:?}");
+        }
+        // The file tools stay allowed for everything else.
+        assert!(after(&args, "--allowedTools").contains(&"Write".to_string()));
+        let _ = fs::remove_dir_all(&root);
     }
 
     // A scratch folder with the kit's script names copied in, as a user's folder gets from the kit.
@@ -1136,7 +1203,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vh-nova-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("--settings").join("scripts")).unwrap();
-        for s in KIT_SCRIPTS { fs::write(root.join("--settings").join("scripts").join(s), "print('ok')\n").unwrap(); }
+        for rel in chat_scripts() { let f = root.join(&rel); fs::create_dir_all(f.parent().unwrap()).unwrap(); fs::write(f, "print('ok')\n").unwrap(); }
         root
     }
 
@@ -1150,8 +1217,8 @@ mod tests {
         fs::remove_file(dir.join("check_facts.py")).unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("check_facts.py")).unwrap();
         let present = present_kit_scripts(&root);
-        assert!(present.contains(&"check_links.py"), "{present:?}");
-        assert!(!present.contains(&"check_facts.py"), "a link out of the kit must not be ruled: {present:?}");
+        assert!(present.contains(&"--settings/scripts/check_links.py".to_string()), "{present:?}");
+        assert!(!present.contains(&"--settings/scripts/check_facts.py".to_string()), "a link out of the kit must not be ruled: {present:?}");
         let rules = script_rules("./--settings/scripts/", &present);
         assert!(!rules.iter().any(|r| r.contains("check_facts")), "{rules:?}");
         let _ = fs::remove_file(&outside);
@@ -1163,7 +1230,7 @@ mod tests {
         let root = scratch_kit("missing");
         fs::remove_file(root.join("--settings").join("scripts").join("build_cv.py")).unwrap();
         let present = present_kit_scripts(&root);
-        assert!(!present.contains(&"build_cv.py") && present.contains(&"export_pdf.py"));
+        assert!(!present.contains(&"--settings/scripts/build_cv.py".to_string()) && present.contains(&"--settings/scripts/export_pdf.py".to_string()));
         let none = std::env::temp_dir().join(format!("vh-nova-nokit-{}", std::process::id()));
         assert!(present_kit_scripts(&none).is_empty());
         let _ = fs::remove_dir_all(&root);
@@ -1212,11 +1279,11 @@ mod tests {
     #[test]
     fn the_rules_use_forward_slashes_and_refuse_windows_drive_paths() {
         // The agent writes the relative form `./…` on every system, so the rules never contain a backslash.
-        let rules = script_rules("./Helmi M\u{fc}ller/--settings/scripts/", KIT_SCRIPTS);
+        let rules = script_rules("./Helmi M\u{fc}ller/--settings/scripts/", &chat_scripts());
         assert!(!rules.is_empty() && rules.iter().all(|r| !r.contains('\\')), "{rules:?}");
         // A Windows drive path or a backslash form is not a relative kit path, so it gets no rule (it is never the form the app gives).
-        assert!(script_rules("C:\\Users\\x\\--settings\\scripts\\", KIT_SCRIPTS).is_empty());
-        assert!(script_rules(".\\--settings\\scripts\\", KIT_SCRIPTS).is_empty());
+        assert!(script_rules("C:\\Users\\x\\--settings\\scripts\\", &chat_scripts()).is_empty());
+        assert!(script_rules(".\\--settings\\scripts\\", &chat_scripts()).is_empty());
     }
 
     #[test]
@@ -1224,8 +1291,7 @@ mod tests {
         // A chat approval passes its exact command through; a chained one is not allowed by the same approval.
         let args = cli_args(&["Bash(touch canary1.txt)".into(), "Bash(ls && rm -rf x)".into()]);
         let allowed = after(&args, "--allowedTools");
-        assert!(allowed.contains(&"Bash(touch canary1.txt)".to_string()));
-        assert!(!allowed.iter().any(|r| r.contains("rm -rf")), "{allowed:?}");
+        assert!(!allowed.iter().any(|r| r.contains("touch") || r.contains("rm -rf")), "{allowed:?}");
     }
 
     #[test]
@@ -1244,14 +1310,6 @@ mod tests {
         assert!(names.iter().all(|n| !n.contains("secret")), "only the core files");
         assert_eq!(keep_core_files_local(&root, std::time::Duration::from_millis(50)), 0, "local files need no waiting");
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn an_approved_command_is_one_plain_command() {
-        assert!(extra_rule_ok("Bash(ls Master_CV)"));
-        for bad in ["Bash(ls && rm x)", "Bash(ls; rm x)", "Bash(ls | head -3)", "Bash(cat a > b)", "Bash(ls $(rm x))", "Bash(ls `rm x`)", "Bash(python3 -c print(1))", "Bash(python -c x)", "Bash(ls || rm x)", "Bash(ls\nrm x)"] {
-            assert!(!extra_rule_ok(bad), "{bad}");
-        }
     }
 
     #[test]
