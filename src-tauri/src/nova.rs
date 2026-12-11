@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -226,26 +227,128 @@ pub(crate) fn script_dir_hint(work: &Path, root: &Path) -> String {
 // What the agents may do without asking: everything a job search needs. Earlier versions allowed only `ls`, `mkdir` and the kit's own
 // scripts, and the agents kept answering "I can't" for ordinary work (installing a Python package, converting a file, reading a CV the
 // user keeps in Downloads). It is the user's own computer and their own Claude account, so every tool is allowed by its bare name.
-const ALLOWED: &[&str] = &["Read", "Write", "Edit", "Glob", "Grep", "Bash", "Task", "Agent", "TodoWrite", "WebSearch", "WebFetch"];
+// Bash is NOT here: a bare shell rule let any command run. Shell use is granted per command: the kit's own scripts (script_rules)
+// and commands the user approved in a chat card (extra_allowed). Measured with the real CLI (permission mode "default"): a bare
+// `Bash` rule ran anything, and `acceptEdits` approved `touch`/`mkdir`-style commands with no rule at all.
+const ALLOWED: &[&str] = &["Read", "Write", "Edit", "Glob", "Grep", "Task", "Agent", "TodoWrite", "WebSearch", "WebFetch"];
+// The kit's script inventory: the one source of truth for which scripts the agents may run (kit/_TEMPLATE/--settings/scripts/script_inventory.json).
+// Only "chat" scripts get a shell rule. "dev" and "lib" scripts get none, so they are refused.
+const INVENTORY: &str = include_str!("../../kit/_TEMPLATE/--settings/scripts/script_inventory.json");
+
+// (where the script lives, its file name, its class) for each entry of the inventory.
+fn inventory() -> Vec<(String, String, String)> {
+    let v: serde_json::Value = serde_json::from_str(INVENTORY).unwrap_or(serde_json::Value::Null);
+    v["skrip"].as_array().map(|list| list.iter().filter_map(|e| Some((
+        e["lokasi"].as_str()?.to_string(), e["nama"].as_str()?.to_string(), e["kelas"].as_str()?.to_string(),
+    ))).collect()).unwrap_or_default()
+}
+
+// The chat scripts as paths relative to the user's folder, e.g. `--settings/scripts/check_links.py`. Anything that is not a plain relative path is dropped.
+pub(crate) fn chat_scripts() -> Vec<String> {
+    inventory().into_iter()
+        .filter(|(_, _, kelas)| kelas == "chat")
+        .map(|(lokasi, nama, _)| format!("{lokasi}/{nama}"))
+        .filter(|p| !p.starts_with('/') && !p.contains("..") && !p.contains('\\') && !p.contains(':'))
+        .collect()
+}
+
+// The chat scripts that really are in the user's folder: regular files (not links) whose real place is inside that folder.
+// A link from the folder to a file elsewhere gets no rule, so a rule can never run a file outside the folder.
+pub(crate) fn present_kit_scripts(root: &Path) -> Vec<String> {
+    let Ok(real_root) = fs::canonicalize(root) else { return vec![] };
+    chat_scripts().into_iter().filter(|rel| {
+        let p = root.join(rel);
+        fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file())
+            && fs::canonicalize(&p).is_ok_and(|real| real.starts_with(&real_root))
+    }).collect()
+}
+
+// The exact command forms for one script path: python3 and python, bare and quoted, alone and with arguments after it.
+fn push_forms(rules: &mut Vec<String>, path: &str) {
+    for py in ["python3", "python"] {
+        for q in ["", "\"", "'"] {
+            let p = format!("{q}{path}{q}");
+            rules.push(format!("Bash({py} {p})"));
+            rules.push(format!("Bash({py} {p} *)"));
+        }
+    }
+}
+
+// Rules for the chat scripts in `present`, for the folder form `sp` (the form the agent is told, see script_dir_hint, e.g. `./Folder/--settings/scripts/`).
+// A script outside --settings/scripts (build_tracker in 02_workflow/03_Tracker) keeps its own path, read from the same folder prefix.
+// A folder name with spaces is written exactly, quoted as the agent quotes it. A name with brackets or quotes cannot be written into a
+// rule (brackets end the rule, quotes change the command text), and a wildcard there matched deeper folders in the probe, so such a
+// folder gets no script rules at all: the kit scripts do not run there until the folder is renamed.
+pub(crate) fn script_rules(sp: &str, present: &[String]) -> Vec<String> {
+    let well_formed = sp.starts_with("./") && sp.ends_with("/--settings/scripts/") && sp.len() <= 200 && !sp.contains("..");
+    if !well_formed || sp.chars().any(|c| "`$;&|<>*\\\n\r\0()'\"".contains(c)) { return vec![]; }
+    let folder = &sp[..sp.len() - "--settings/scripts/".len()];
+    let chat = chat_scripts();
+    let mut rules = vec![];
+    for rel in present.iter().filter(|r| chat.contains(r)) { push_forms(&mut rules, &format!("{folder}{rel}")); }
+    rules
+}
+
+// The same rules with the folder's full path, which the chat note gives the agent ("always use this full path"). Only for a path that
+// no rule can hold badly (the same characters as script_rules refuses); a Windows path gets none, and the relative form is used there.
+pub(crate) fn absolute_script_rules(root: &Path, present: &[String]) -> Vec<String> {
+    let base = root.to_string_lossy().to_string();
+    if !base.starts_with('/') || base.len() > 200 || base.contains("..") || base.chars().any(|c| "`$;&|<>*\\\n\r\0()'\"".contains(c)) { return vec![]; }
+    let chat = chat_scripts();
+    let mut rules = vec![];
+    for rel in present.iter().filter(|r| chat.contains(r)) { push_forms(&mut rules, &format!("{base}/{rel}")); }
+    rules
+}
+
 // The one thing that stays refused: commands that ask for the administrator password. Nothing in a job search needs them.
 const DENIED: &[&str] = &["Bash(sudo *)"];
 
-// Commands the user approved in a chat card ("Allow once / Always allow"), passed on as exact `Bash(<command>)` rules.
-// Only single shell commands; anything that deletes, formats or needs admin rights is never allowed this way
-// (deleting goes through the app's own Trash).
-const NEVER_ALLOW: &[&str] = &["rm", "rmdir", "del", "erase", "rd", "format", "sudo", "su", "dd", "mkfs", "shutdown", "reboot", "diskpart", "chmod", "chown", "reg", "sc", "net", "powershell", "pwsh", "cmd"];
-fn extra_rule_ok(p: &str) -> bool {
-    let Some(inner) = p.strip_prefix("Bash(").and_then(|x| x.strip_suffix(')')) else { return false };
-    let inner = inner.trim();
-    if inner.is_empty() || inner.len() > 300 || inner.contains('\n') || inner.contains('\r') || inner.contains('\0') { return false; }
-    // One plain command: no chaining, pipes, redirects or substitution (a rule for `ls` must not also run `rm`).
-    if ["&&", "||", ";", "|", ">", "<", "`", "$(", "&"].iter().any(|op| inner.contains(op)) { return false; }
-    let words: Vec<String> = inner.split_whitespace().map(|w| w.to_lowercase()).collect();
-    let first = words.first().cloned().unwrap_or_default();
-    let first = first.rsplit(['/', '\\']).next().unwrap_or("").trim_end_matches(".exe").to_string();
-    if NEVER_ALLOW.contains(&first.as_str()) { return false; }
-    // Code typed into the command line is never approved.
-    !(first.starts_with("python") && words.iter().skip(1).any(|w| w == "-c"))
+// Writes the agents may never make. A file the agents can write and a script can import or run is a way around the rules, so these are all refused:
+// the kit's script folder and Claude's own folder (a written script could be run), every folder that holds a chat script (a planted module
+// there is imported first, e.g. next to build_tracker), each chat script's file, and every CLAUDE.md (the app puts it into each later prompt).
+// Deny rules win over the bare Write and Edit allow.
+pub(crate) fn write_denials(present: &[String]) -> Vec<String> {
+    let mut places: Vec<String> = vec!["**/--settings/**".into(), "**/.claude/**".into(), "**/CLAUDE.md".into()];
+    for rel in present {
+        places.push(format!("**/{rel}"));
+        if let Some((dir, _)) = rel.rsplit_once('/') { places.push(format!("**/{dir}/**")); }
+    }
+    places.dedup();
+    let mut seen = std::collections::HashSet::new();
+    places.retain(|p| seen.insert(p.clone()));
+    places.iter().flat_map(|p| [format!("Write({p})"), format!("Edit({p})")]).collect()
+}
+
+// What a folder name that cannot be written into a shell rule costs, in plain words (for the agent to tell the user). None when the name is fine.
+pub(crate) fn folder_name_problem(root: &Path) -> Option<String> {
+    let name = root.file_name()?.to_string_lossy().to_string();
+    let bad: Vec<char> = "()'\"".chars().filter(|c| name.contains(*c)).collect();
+    if bad.is_empty() { return None; }
+    let list = bad.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+    Some(format!("Important: the user's folder name \"{name}\" has the character(s) {list}, so Vantage cannot allow the kit's scripts there (they are refused, nothing is run). Tell the user in plain words to rename the folder without those characters, then try again; do not try another way to run the scripts."))
+}
+
+// A small file for one run (the permission rules, the agent, the note), so a long command line never hits the system limit: Windows allows
+// about 32,000 characters in all, 8,000 through a .cmd launcher, and these alone used to be 20,000 to 40,000. The file is named by its content
+// and kept in a folder only the user can open; None when it cannot be written (the caller then passes the text on the command line).
+pub(crate) fn run_file(kind: &str, ext: &str, content: &str) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut h);
+    let dir = std::env::temp_dir().join("vantage-cli");
+    fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)); }
+    let path = dir.join(format!("{kind}-{:016x}.{ext}", h.finish()));
+    if fs::read_to_string(&path).is_ok_and(|old| old == content) { return Some(path); }
+    fs::write(&path, content).ok()?;
+    Some(path)
+}
+
+// Commands approved in a chat card pass only when they are exactly one of the kit's own script rules. Any other command is refused,
+// so a card can never widen the shell rules (no free-form Bash, no node, sh -c, env, find -delete and so on).
+pub(crate) fn approved_rules(extra: &[String], scripts: &[String]) -> Vec<String> {
+    extra.iter().filter(|p| scripts.contains(p)).take(40).cloned().collect()
 }
 
 // The active profile, as the app itself knows it: the exact absolute path (never only the name, since two profiles can share one)
@@ -267,30 +370,77 @@ When the user asks you to fix something, diagnose first and report what is missi
 Never use sudo. Ask before deleting something the user made.";
 // The one place that decides how Vantage starts Claude Code, for chat replies and for the scheduled Morning Report.
 pub(crate) fn cli_command(bin: &Path, work: &Path, root: &Path, note: &str, model: &str, extra_allowed: &[String]) -> Command {
-    let _ = root;
+    let present = present_kit_scripts(root);
+    let scripts: Vec<String> = script_rules(&script_dir_hint(work, root), &present).into_iter()
+        .chain(absolute_script_rules(root, &present)).collect();
+    // No settings source is loaded (see --setting-sources below), so the folder's CLAUDE.md is passed in here as instructions.
+    let claude_md = fs::read_to_string(work.join("CLAUDE.md")).unwrap_or_default();
+    let mut note = if claude_md.trim().is_empty() { note.to_string() } else { format!("{note}\n\n----- CLAUDE.md -----\n{claude_md}") };
+    if let Some(problem) = folder_name_problem(root) { note = format!("{note}\n\n{problem}"); }
+    // The permission rules go in one settings file (--settings), not on the command line: 276 rules were 17,000 to 31,000 characters.
+    let allow: Vec<String> = ALLOWED.iter().map(|a| a.to_string()).chain(scripts.iter().cloned()).chain(approved_rules(extra_allowed, &scripts)).collect();
+    let deny: Vec<String> = DENIED.iter().map(|d| d.to_string()).chain(write_denials(&present)).collect();
+    let settings = serde_json::json!({ "permissions": { "allow": allow, "deny": deny } }).to_string();
     let mut cmd = claude_cmd(bin);
     cmd.current_dir(work)
         .args(["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
-        .args(["--permission-mode", "acceptEdits", "--permission-prompts", "none", "--append-system-prompt", note])
+        // "default" (not acceptEdits): every tool outside the allow list is refused, with no prompt to answer.
+        .args(["--permission-mode", "default", "--permission-prompts", "none"])
         // No MCP connectors from the user's own Claude setup (Gmail, Canva, …): Vantage does not use them, and their
         // tool lists alone add tens of thousands of tokens to every session.
         .arg("--strict-mcp-config")
         // Only the tools Vantage uses, and none of the user's own plugins and skills: together they halve what every
         // step of a reply has to carry (about 33k to 15k tokens measured).
         .arg("--tools").args(TOOLS)
-        .args(["--setting-sources", "project,local"])
-        .args(["--model", model])
-        .arg("--allowedTools").args(ALLOWED)
-        .args(extra_allowed.iter().filter(|p| extra_rule_ok(p)).take(40))
-        .arg("--disallowedTools").args(DENIED);
+        // No settings source at all. The folder's project settings were a trust gap: a `.claude/settings.json` there ran a
+        // SessionStart hook (probed), and a `settings.local.json` granted Bash. The agent comes in through --agents (agent_args),
+        // CLAUDE.md through the note and the rules through --settings, so nothing from the folder's settings is loaded.
+        .args(["--setting-sources", ""])
+        .args(["--model", model]);
+    match run_file("settings", "json", &settings) { Some(f) => cmd.arg("--settings").arg(f), None => cmd.arg("--settings").arg(&settings) };
+    match run_file("note", "txt", &note) { Some(f) => cmd.arg("--append-system-prompt-file").arg(f), None => cmd.arg("--append-system-prompt").arg(&note) };
     cmd
+}
+
+// The agent (Raka, Sinta, …) for this run, as `--agents <json> --agent <name>`: its file from the work folder's .claude/agents, read here
+// and passed as text, because Claude Code would otherwise load the folder's settings and hooks to find it. Empty when the agent is not
+// there or its name is not a plain word (then the run has no agent, and the caller says so).
+pub(crate) fn agent_args(work: &Path, name: &str) -> Vec<String> {
+    let plain = !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !plain { return vec![]; }
+    let Ok(text) = fs::read_to_string(work.join(".claude").join("agents").join(format!("{name}.md"))) else { return vec![] };
+    let Some(def) = parse_agent(&text) else { return vec![] };
+    let json = serde_json::json!({ name: def }).to_string();
+    let arg = run_file("agent", "json", &json).map(|f| f.to_string_lossy().to_string()).unwrap_or(json);
+    vec!["--agents".into(), arg, "--agent".into(), name.into()]
+}
+
+// An agent file: `---` frontmatter with `description:` and `tools:` lines, then the prompt. None when there is no prompt.
+pub(crate) fn parse_agent(text: &str) -> Option<serde_json::Value> {
+    let rest = text.trim_start().strip_prefix("---")?;
+    let (front, body) = rest.split_once("\n---")?;
+    let mut desc = String::new();
+    let mut tools: Vec<String> = vec![];
+    for line in front.lines() {
+        if let Some(v) = line.strip_prefix("description:") { desc = v.trim().trim_matches('"').to_string(); }
+        if let Some(v) = line.strip_prefix("tools:") {
+            tools = v.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+        }
+    }
+    let prompt = body.trim();
+    if prompt.is_empty() { return None; }
+    let mut def = serde_json::json!({ "description": desc, "prompt": prompt });
+    // No tools line means the agent gets the run's own tools, so an empty list is left out (it would mean none).
+    if !tools.is_empty() { def["tools"] = serde_json::json!(tools); }
+    Some(def)
 }
 
 // `vantage-app --print-cli-args`: the exact arguments the app gives Claude Code, as JSON. tools/permission_probe.py runs the real CLI with them,
 // so the permission check never drifts from what the app really does.
-pub fn print_cli_args(work: &str, root: &str) {
+pub fn print_cli_args(work: &str, root: &str, agent: &str) {
     let note = format!("The kit scripts are in `{}`.", script_dir_hint(Path::new(work), Path::new(root)));
-    let c = cli_command(Path::new("claude"), Path::new(work), Path::new(root), &note, "haiku", &[]);
+    let mut c = cli_command(Path::new("claude"), Path::new(work), Path::new(root), &note, "haiku", &[]);
+    if !agent.is_empty() { c.args(agent_args(Path::new(work), agent)); }
     let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().to_string()).collect();
     println!("{}", serde_json::to_string(&args).unwrap_or_default());
 }
@@ -340,7 +490,7 @@ when asked to check or change raw facts, open and edit that file, not the about-
     crate::ensure_agents(&work, &root);
     let mut cmd = cli_command(&bin, &work, &root, &note, &model, &extra_allowed);
     if !agent.is_empty() {
-        cmd.args(["--agent", &agent]);
+        cmd.args(agent_args(&work, &agent));
     }
     // How hard the model thinks (thinking is billed as output): low for plain conversation, default for real work.
     if chat_ok(&effort) {
@@ -875,14 +1025,18 @@ mod tests {
     }
 
     #[test]
-    fn approval_rules_refuse_destructive_commands() {
-        assert!(extra_rule_ok("Bash(python3 ./--settings/scripts/doctor.py)"));
-        assert!(extra_rule_ok("Bash(cd ./Master_CV)"));
-        for bad in ["Bash(rm -rf x)", "Bash(sudo ls)", "Bash(C:\\Windows\\System32\\cmd.exe /c dir)", "Bash(powershell -c x)", "Bash()", "python3 x"] {
-            assert!(!extra_rule_ok(bad), "{bad}");
-        }
-        assert!(!extra_rule_ok(&format!("Bash({})", "x".repeat(301))));
-        assert!(!extra_rule_ok("Bash(ls\nrm x)"));
+    fn a_chat_approval_passes_only_an_exact_kit_script_rule() {
+        let scripts = script_rules("./--settings/scripts/", &chat_scripts());
+        let asked = [
+            "Bash(python3 ./--settings/scripts/check_links.py)", "Bash(python3 ./--settings/scripts/check_links.py *)",
+            "Bash(rm -rf x)", "Bash(ls Master_CV)", "Bash(node x.js)", "Bash(python3 ./--settings/scripts/backup_user.py)",
+            "Bash(python3 -c print(1))", "Bash(python3 ./--settings/scripts/check_links.py && rm x)", "Bash(*)",
+        ].map(String::from);
+        assert_eq!(approved_rules(&asked, &scripts), vec!["Bash(python3 ./--settings/scripts/check_links.py)".to_string(), "Bash(python3 ./--settings/scripts/check_links.py *)".to_string()]);
+        // Each of these must be refused, not only the ones above.
+        let refused = ["Bash(sh -c x)", "Bash(bash -c x)", "Bash(zsh -c x)", "Bash(env x)", "Bash(xargs rm)", "Bash(node x.js)", "Bash(perl -e x)",
+                       "Bash(curl https://example.invalid)", "Bash(open x)", "Bash(python3 *)", "Bash(find . -delete)"].map(String::from);
+        assert!(approved_rules(&refused, &scripts).is_empty(), "{:?}", approved_rules(&refused, &scripts));
     }
 
     #[test]
@@ -987,24 +1141,254 @@ mod tests {
         cli_command(Path::new("claude"), Path::new(work), Path::new(root), "note", "haiku", extra).get_args().map(|a| a.to_string_lossy().to_string()).collect()
     }
     fn cli_args(extra: &[String]) -> Vec<String> { cli_args_for("/w", "/w", extra) }
+    // The permission rules of a run: they are in the settings file the command names (or inline when it could not be written).
+    fn policy(args: &[String], key: &str) -> Vec<String> {
+        let v = after(args, "--settings").first().cloned().unwrap_or_default();
+        let text = fs::read_to_string(&v).unwrap_or(v);
+        let j: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        j["permissions"][key].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+    }
     // The values after a flag, up to the next flag.
     fn after(args: &[String], flag: &str) -> Vec<String> {
         args.iter().skip_while(|a| *a != flag).skip(1).take_while(|a| !a.starts_with("--")).cloned().collect()
     }
 
     #[test]
-    fn the_agents_are_free_to_work() {
-        // Users reported agents refusing ordinary work. Every tool is allowed by its bare name; only sudo is refused.
+    fn the_agents_have_no_bare_shell_and_keep_their_file_tools() {
+        // Least privilege: file and web tools are allowed by name, Bash is not. Shell is granted per command only.
         let args = cli_args(&[]);
-        let allowed = after(&args, "--allowedTools");
-        for bare in ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebSearch", "WebFetch", "Task"] {
-            assert!(allowed.contains(&bare.to_string()), "{bare} must be allowed without a path or command rule");
+        let allowed = policy(&args, "allow");
+        for bare in ["Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch", "Task"] {
+            assert!(allowed.contains(&bare.to_string()), "{bare} must stay allowed");
         }
-        assert_eq!(after(&args, "--disallowedTools"), vec!["Bash(sudo *)".to_string()], "sudo is the only refused command");
-        let tools = after(&args, "--tools");
-        for t in ["Read", "Write", "Edit", "Glob", "Grep", "Bash"] { assert!(tools.contains(&t.to_string()), "{t} must be available"); }
+        assert!(!allowed.iter().any(|r| r == "Bash"), "a bare Bash rule must never come back: {allowed:?}");
+        assert!(policy(&args, "deny").contains(&"Bash(sudo *)".to_string()), "sudo stays refused");
+        // Bash stays in the tool list so the model can ask; the allow list decides what runs.
+        assert!(after(&args, "--tools").contains(&"Bash".to_string()));
+        assert_eq!(after(&args, "--permission-mode"), vec!["default".to_string()]);
+        // No settings source at all: a project settings file ran a hook in the probe, so nothing from the folder's settings loads.
+        assert_eq!(after(&args, "--setting-sources"), vec![String::new()], "no settings source may be loaded from the folder");
         // The same holds wherever the user's folder is.
-        assert_eq!(after(&cli_args_for("/pkg", "/pkg/Helmi M\u{fc}ller", &[]), "--allowedTools"), allowed);
+        // The file tools are the same wherever the folder is; only the kit-script shell rule follows the folder's path.
+        let other = policy(&cli_args_for("/pkg", "/pkg/Helmi M\u{fc}ller", &[]), "allow");
+        let files = |v: &[String]| v.iter().filter(|r| !r.starts_with("Bash(")).cloned().collect::<Vec<_>>();
+        assert_eq!(files(&other), files(&allowed));
+    }
+
+    #[test]
+    fn the_standing_shell_rules_name_each_kit_script_exactly() {
+        let chat = chat_scripts();
+        let rules = script_rules("./--settings/scripts/", &chat);
+        // Each chat script x (python3, python) x (bare, ", ') x (command alone, command with arguments)
+        assert_eq!(rules.len(), chat.len() * 2 * 3 * 2);
+        for want in ["Bash(python3 ./--settings/scripts/check_links.py)", "Bash(python3 ./--settings/scripts/check_links.py *)",
+                     "Bash(python ./--settings/scripts/check_report.py *)", "Bash(python3 \"./--settings/scripts/build_cv.py\" *)",
+                     "Bash(python3 ./02_workflow/03_Tracker/build_tracker.py)"] {
+            assert!(rules.iter().any(|r| r == want), "missing {want}");
+        }
+        // No wildcard over the folder or the script name.
+        assert!(!rules.iter().any(|r| r.contains("scripts/*") || r.contains("*/")), "{rules:?}");
+        // A script folder that is not the kit's shape, or that tries to smuggle a second command, gets no rule.
+        for bad in ["/abs/scripts/", "./a/../../etc/", "./x; rm -rf /", "./x$(id)/", "./x`id`/", "./x\"/", "./x*/", "./x"] {
+            assert!(script_rules(bad, &chat).is_empty(), "no rule for {bad:?}");
+        }
+        // The `..` path form never gets a rule, even with a valid-looking script name at its end.
+        assert!(script_rules("./--settings/../--settings/scripts/", &chat).is_empty());
+        // A folder with spaces (and umlauts) is written exactly, with the quoted spellings too; no wildcard anywhere.
+        let spaced = script_rules("./Helmi M\u{fc}ller/--settings/scripts/", &chat);
+        assert_eq!(spaced.len(), chat.len() * 2 * 3 * 2);
+        assert!(spaced.iter().any(|r| r == "Bash(python3 \"./Helmi M\u{fc}ller/--settings/scripts/check_links.py\")"), "{spaced:?}");
+        assert!(spaced.iter().all(|r| !r.contains("*/")), "no folder wildcard: {spaced:?}");
+        // Brackets or quotes in the folder name cannot be written into a rule, and a wildcard would match deeper folders: no rule.
+        for name in ["Helmi (Mu) 1", "O'Brien", "Anna \"Ann\" B"] {
+            assert!(script_rules(&format!("./{name}/--settings/scripts/"), &chat).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_inventory_call_forms_are_the_rules_and_dev_scripts_get_none() {
+        // One source of truth: every chat script's SOP call form (bentuk) is an exact rule, and every dev or lib script has no rule.
+        let rules = script_rules("./--settings/scripts/", &chat_scripts());
+        let mut seen_chat = 0;
+        for (lokasi, nama, kelas) in inventory() {
+            let rel = format!("{lokasi}/{nama}");
+            if kelas == "chat" {
+                seen_chat += 1;
+                assert!(rules.contains(&format!("Bash(python3 ./{rel})")), "no rule for chat script {rel}");
+                // The SOP form, minus the `python3 ` and the arguments, must be that same path.
+                let bentuk = serde_json::from_str::<serde_json::Value>(INVENTORY).unwrap()["skrip"].as_array().unwrap().iter()
+                    .find(|e| e["nama"] == nama.as_str()).unwrap()["bentuk"].as_array().cloned().unwrap_or_default();
+                for form in bentuk.iter().filter_map(|b| b.as_str()) {
+                    let token = form.split_whitespace().nth(1).unwrap_or_default().trim_start_matches("./");
+                    assert_eq!(token, rel, "SOP call form {form:?} is not the rule path");
+                }
+            } else {
+                assert!(!rules.iter().any(|r| r.contains(&format!("/{nama}"))), "{kelas} script {nama} must have no rule");
+            }
+        }
+        assert_eq!(seen_chat, 23, "the inventory lists 23 chat scripts");
+    }
+
+    #[test]
+    fn the_agents_cannot_write_the_scripts_they_run() {
+        let root = scratch_kit("writes");
+        let r = root.to_string_lossy().to_string();
+        let args = cli_args_for(&r, &r, &[]);
+        let denied = policy(&args, "deny");
+        for want in ["Write(**/--settings/**)", "Edit(**/--settings/**)", "Write(**/.claude/**)", "Edit(**/.claude/**)",
+                     "Write(**/02_workflow/03_Tracker/build_tracker.py)", "Edit(**/--settings/scripts/check_links.py)",
+                     // the folder that holds build_tracker: a planted module there would be imported first
+                     "Write(**/02_workflow/03_Tracker/**)", "Edit(**/02_workflow/03_Tracker/**)",
+                     // the file the app puts into every later prompt
+                     "Write(**/CLAUDE.md)", "Edit(**/CLAUDE.md)"] {
+            assert!(denied.iter().any(|d| d == want), "missing {want} in {denied:?}");
+        }
+        // Every folder that holds a chat script is covered, whatever the inventory lists.
+        for rel in chat_scripts() {
+            let dir = rel.rsplit_once('/').unwrap().0;
+            assert!(denied.iter().any(|d| d == &format!("Write(**/{dir}/**)")), "folder {dir} of {rel} is writable");
+        }
+        // The file tools stay allowed for everything else.
+        assert!(policy(&args, "allow").contains(&"Write".to_string()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_command_line_stays_short_even_for_a_long_windows_folder_name() {
+        // Windows allows about 32,700 characters for a whole command line and 8,191 through a .cmd launcher. The rules, the agent and
+        // the note (which holds CLAUDE.md, 4,000 to 7,000 characters) are in files, so only their short paths are on the line.
+        let pkg = std::env::temp_dir().join(format!("vh-nova-long-{}", std::process::id()));
+        let long = "A".repeat(120) + " B";
+        let root = pkg.join(&long);
+        let _ = fs::remove_dir_all(&pkg);
+        for rel in chat_scripts() { let f = root.join(&rel); fs::create_dir_all(f.parent().unwrap()).unwrap(); fs::write(f, "x").unwrap(); }
+        fs::write(pkg.join("CLAUDE.md"), "x".repeat(8000)).unwrap();
+        fs::create_dir_all(pkg.join(".claude/agents")).unwrap();
+        fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../kit/.claude/agents/sinta.md"), pkg.join(".claude/agents/sinta.md")).unwrap();
+        let mut cmd = cli_command(Path::new("claude"), &pkg, &root, &"n".repeat(3000), "sonnet", &[]);
+        cmd.args(agent_args(&pkg, "sinta"));
+        let line: usize = cmd.get_args().map(|a| a.to_string_lossy().len() + 3).sum();
+        assert!(line < 8000, "command line is {line} characters");
+        // The rules are still all there, in the settings file.
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        assert!(policy(&args, "allow").iter().any(|r| r.contains("build_tracker.py")), "rules must reach the run");
+        assert!(policy(&args, "allow").len() > 200);
+        let _ = fs::remove_dir_all(&pkg);
+    }
+
+    #[test]
+    fn a_folder_name_that_cannot_hold_a_rule_is_told_to_the_user_not_left_silent() {
+        for name in ["Helmi (Mu) 1", "O'Brien", "Anna \"Ann\" B"] {
+            let msg = folder_name_problem(Path::new(&format!("/x/{name}"))).expect(name);
+            assert!(msg.contains("rename the folder"), "{msg}");
+        }
+        assert!(folder_name_problem(Path::new("/x/Helmi M\u{fc}ller")).is_none());
+        // It reaches the agent through the run's note.
+        let pkg = std::env::temp_dir().join(format!("vh-nova-badname-{}", std::process::id()));
+        let root = pkg.join("Helmi (Mu) 1");
+        fs::create_dir_all(&root).unwrap();
+        let cmd = cli_command(Path::new("claude"), &pkg, &root, "note", "haiku", &[]);
+        let all: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        let note = all.iter().position(|a| a == "--append-system-prompt-file").map(|i| fs::read_to_string(&all[i + 1]).unwrap()).unwrap();
+        assert!(note.contains("rename the folder"), "{note}");
+        assert!(!policy(&all, "allow").iter().any(|r| r.contains("check_links")), "no script rule for that folder");
+        let _ = fs::remove_dir_all(&pkg);
+    }
+
+    // A scratch folder with the kit's script names copied in, as a user's folder gets from the kit.
+    fn scratch_kit(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("vh-nova-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("--settings").join("scripts")).unwrap();
+        for rel in chat_scripts() { let f = root.join(&rel); fs::create_dir_all(f.parent().unwrap()).unwrap(); fs::write(f, "print('ok')\n").unwrap(); }
+        root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kit_script_that_is_a_link_out_of_the_kit_gets_no_rule() {
+        let root = scratch_kit("link");
+        let outside = root.with_extension("outside.py");
+        fs::write(&outside, "print('outside')\n").unwrap();
+        let dir = root.join("--settings").join("scripts");
+        fs::remove_file(dir.join("check_facts.py")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("check_facts.py")).unwrap();
+        let present = present_kit_scripts(&root);
+        assert!(present.contains(&"--settings/scripts/check_links.py".to_string()), "{present:?}");
+        assert!(!present.contains(&"--settings/scripts/check_facts.py".to_string()), "a link out of the kit must not be ruled: {present:?}");
+        let rules = script_rules("./--settings/scripts/", &present);
+        assert!(!rules.iter().any(|r| r.contains("check_facts")), "{rules:?}");
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_kit_script_gets_no_rule_and_a_folder_without_a_kit_gets_none() {
+        let root = scratch_kit("missing");
+        fs::remove_file(root.join("--settings").join("scripts").join("build_cv.py")).unwrap();
+        let present = present_kit_scripts(&root);
+        assert!(!present.contains(&"--settings/scripts/build_cv.py".to_string()) && present.contains(&"--settings/scripts/export_pdf.py".to_string()));
+        let none = std::env::temp_dir().join(format!("vh-nova-nokit-{}", std::process::id()));
+        assert!(present_kit_scripts(&none).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_agent_comes_in_as_text_and_the_folders_settings_do_not() {
+        let work = std::env::temp_dir().join(format!("vh-nova-agent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(work.join(".claude").join("agents")).unwrap();
+        let kit_agent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kit/.claude/agents/sinta.md");
+        fs::copy(&kit_agent, work.join(".claude").join("agents").join("sinta.md")).unwrap();
+        // The folder's own settings file (hooks, permissions) is written, and must not be loaded: no setting source is given.
+        fs::write(work.join(".claude").join("settings.json"), r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo x"}]}]}}"#).unwrap();
+        fs::write(work.join("CLAUDE.md"), "MARKER-CLAUDE-MD").unwrap();
+        let args = agent_args(&work, "sinta");
+        assert_eq!(args.len(), 4, "{args:?}");
+        assert_eq!(args[0], "--agents");
+        assert_eq!(args[2..], ["--agent".to_string(), "sinta".to_string()]);
+        let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&args[1]).unwrap_or_else(|_| args[1].clone())).unwrap();
+        assert!(json["sinta"]["prompt"].as_str().is_some_and(|p| p.starts_with("Ada dua cara")), "{json}");
+        assert!(json["sinta"]["description"].as_str().is_some_and(|d| !d.is_empty()));
+        assert!(json["sinta"]["tools"].as_array().is_some_and(|t| !t.is_empty()));
+        // Only plain agent names are read from the folder; a path-like name gets no agent.
+        for bad in ["../sinta", "Sinta", "sinta/../raka", ""] { assert!(agent_args(&work, bad).is_empty(), "{bad}"); }
+        assert!(agent_args(&work, "missing").is_empty());
+        // The run's command: no settings source, the folder's CLAUDE.md inside the instructions.
+        let cmd = cli_command(Path::new("claude"), &work, &work, "the app's note", "haiku", &[]);
+        let all: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        let sources = all.iter().position(|a| a == "--setting-sources").map(|i| all[i + 1].clone());
+        assert_eq!(sources.as_deref(), Some(""));
+        assert!(!all.iter().any(|a| a == "project" || a == "local" || a == "user"), "no settings source may be named");
+        let note = all.iter().position(|a| a == "--append-system-prompt-file").map(|i| fs::read_to_string(&all[i + 1]).unwrap_or_default()).unwrap_or_default();
+        assert!(note.starts_with("the app's note") && note.contains("MARKER-CLAUDE-MD"), "{note}");
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn an_agent_file_without_a_prompt_is_not_an_agent() {
+        assert!(parse_agent("---\nname: x\ndescription: d\n---\n\n").is_none());
+        assert!(parse_agent("no frontmatter at all").is_none());
+        let def = parse_agent("---\nname: x\ndescription: d\n---\nDo it.").unwrap();
+        assert!(def.get("tools").is_none(), "no tools line means the run's own tools");
+    }
+
+    #[test]
+    fn the_rules_use_forward_slashes_and_refuse_windows_drive_paths() {
+        // The agent writes the relative form `./…` on every system, so the rules never contain a backslash.
+        let rules = script_rules("./Helmi M\u{fc}ller/--settings/scripts/", &chat_scripts());
+        assert!(!rules.is_empty() && rules.iter().all(|r| !r.contains('\\')), "{rules:?}");
+        // A Windows drive path or a backslash form is not a relative kit path, so it gets no rule (it is never the form the app gives).
+        assert!(script_rules("C:\\Users\\x\\--settings\\scripts\\", &chat_scripts()).is_empty());
+        assert!(script_rules(".\\--settings\\scripts\\", &chat_scripts()).is_empty());
+    }
+
+    #[test]
+    fn an_approved_command_is_allowed_only_as_that_exact_command() {
+        // A chat approval passes its exact command through; a chained one is not allowed by the same approval.
+        let args = cli_args(&["Bash(touch canary1.txt)".into(), "Bash(ls && rm -rf x)".into()]);
+        let allowed = policy(&args, "allow");
+        assert!(!allowed.iter().any(|r| r.contains("touch") || r.contains("rm -rf")), "{allowed:?}");
     }
 
     #[test]
@@ -1023,14 +1407,6 @@ mod tests {
         assert!(names.iter().all(|n| !n.contains("secret")), "only the core files");
         assert_eq!(keep_core_files_local(&root, std::time::Duration::from_millis(50)), 0, "local files need no waiting");
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn an_approved_command_is_one_plain_command() {
-        assert!(extra_rule_ok("Bash(ls Master_CV)"));
-        for bad in ["Bash(ls && rm x)", "Bash(ls; rm x)", "Bash(ls | head -3)", "Bash(cat a > b)", "Bash(ls $(rm x))", "Bash(ls `rm x`)", "Bash(python3 -c print(1))", "Bash(python -c x)", "Bash(ls || rm x)", "Bash(ls\nrm x)"] {
-            assert!(!extra_rule_ok(bad), "{bad}");
-        }
     }
 
     #[test]

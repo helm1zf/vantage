@@ -86,18 +86,29 @@ fn local_ts(n: NaiveDateTime) -> i64 {
     Local.from_local_datetime(&n).earliest().map(|d| d.timestamp()).unwrap_or(0)
 }
 
-// Whether today already has a Morning Report with its JSON (a manual run counts: the day is not searched twice).
+// Whether today already has a finished Morning Report (a manual run counts: the day is not searched twice).
+// "Finished" means the kit's own validator says OK: the same check (--settings/scripts/check_report.py) the kit runs
+// before it builds the report, so the scheduler and the kit cannot disagree. If the validator cannot run, the report
+// does not count and the run is reported as not done.
 pub fn report_exists_on(root: &Path, day: NaiveDate) -> bool {
     let dir = root.join("02_workflow").join("Laporan_Pagi").join(day.format("%Y-%m-%d").to_string());
     let Ok(files) = fs::read_dir(dir) else { return false };
-    files.flatten().any(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.contains("Laporan_Pagi") || !name.ends_with(".json") || !entry.path().is_file() { return false; }
-        fs::File::open(entry.path()).ok()
-            .and_then(|file| serde_json::from_reader::<_, serde_json::Value>(BufReader::new(file)).ok())
-            .is_some_and(|report| report.is_object())
-    })
+    let reports: Vec<PathBuf> = files.flatten().map(|entry| entry.path()).filter(|path| {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        name.contains("Laporan_Pagi") && name.ends_with(".json") && path.is_file()
+    }).collect();
+    reports.iter().any(|report| kit_validator_ok(root, report))
+}
+
+// Runs the kit validator on one report file. True only when it prints OK and exits 0.
+fn kit_validator_ok(root: &Path, report: &Path) -> bool {
+    let script = root.join("--settings").join("scripts").join("check_report.py");
+    if !script.is_file() { return false; }
+    let Ok(py) = crate::pyfind::for_kit_scripts() else { return false };
+    let mut c = Command::new(py);
+    crate::quiet(&mut c);
+    let Ok(out) = c.current_dir(root).arg(&script).arg(report).output() else { return false };
+    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "OK"
 }
 fn keywords_set(root: &Path) -> bool {
     fs::read_to_string(settings_dir(root).join("search_settings.json")).ok()
@@ -368,7 +379,7 @@ fn attempt(root: &Path) -> (Result<(), String>, Vec<String>) {
     let work = crate::nova::work_dir(root);
     crate::ensure_agents(&work, root);
     let mut cmd = crate::nova::cli_command(&bin, &work, root, &note(&work, root), "sonnet", &[]);
-    cmd.args(["--agent", "sinta", "--max-budget-usd", "8.00"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(crate::nova::agent_args(&work, "sinta")).args(["--max-budget-usd", "8.00"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => return (Err(crate::nova::start_error(&e)), vec![]) };
     if let Some(mut si) = child.stdin.take() { use std::io::Write; let _ = si.write_all(PROMPT.as_bytes()); }
     let (out, mut err) = match (child.stdout.take(), child.stderr.take()) {
@@ -405,6 +416,13 @@ pub fn friendly_error(text: &str, code: Option<i32>) -> String {
     format!("No report was written (exit code {}). Press Try again to run it once more.", code.map(|c| c.to_string()).unwrap_or_else(|| "none".into()))
 }
 // Adds the refused tools to a failure, in plain words: the user learns what Claude Code was not allowed to do, not what it tried.
+// What a finished unattended run says. An action Claude Code was not allowed to take would have needed an approval, which a scheduled
+// run cannot get, so it is never skipped silently: the run is shown as not done and names the actions that did not run.
+pub(crate) fn outcome(ok: bool, error: &str, denied: &[String]) -> (bool, String) {
+    if !ok { return (false, with_denied(error, denied)); }
+    if denied.is_empty() { return (true, String::new()); }
+    (false, format!("Not done: Claude Code was not allowed to use {}, so those steps did not run. The report may be incomplete.", denied.join(", ")))
+}
 pub fn with_denied(error: &str, denied: &[String]) -> String {
     if denied.is_empty() { return error.to_string(); }
     format!("{error} Claude Code was not allowed to use: {}.", denied.join(", "))
@@ -416,7 +434,7 @@ pub fn run_scheduled(root: &str) -> i32 {
     let start = now_ts();
     // Every outcome is written to the state file, so the page shows it the next time the app opens (the run itself has no window).
     let finish = |ok: bool, error: &str, denied: Vec<String>| {
-        let error = if ok { String::new() } else { with_denied(error, &denied) };
+        let (ok, error) = outcome(ok, error, &denied);
         write_state(&root, &RunState { start, end: now_ts(), ok, error: error.clone(), denied });
         notify(&if ok { "Your Morning Report is ready.".to_string() } else { format!("Morning Report failed: {error}") });
         if ok { 0 } else { 1 }
@@ -549,6 +567,17 @@ mod tests {
     }
 
     #[test]
+    fn a_scheduled_run_with_a_refused_action_is_not_done_and_says_so() {
+        // Refused actions would have needed an approval a scheduled run cannot give: never a silent success.
+        let (ok, text) = outcome(true, "", &["Bash".to_string()]);
+        assert!(!ok, "a refused action is not done");
+        assert!(text.starts_with("Not done:") && text.contains("Bash") && text.contains("did not run"), "{text}");
+        assert_eq!(outcome(true, "", &[]), (true, String::new()), "a clean run is done");
+        let (ok, text) = outcome(false, "The search failed.", &["Bash".to_string()]);
+        assert!(!ok && text.starts_with("The search failed.") && text.contains("Bash"), "{text}");
+    }
+
+    #[test]
     fn a_failed_run_names_the_refused_tools_in_plain_words() {
         let e = with_denied(&friendly_error("", Some(1)), &["Bash".into(), "WebFetch".into()]);
         assert!(e.ends_with("Claude Code was not allowed to use: Bash, WebFetch."), "{e}");
@@ -654,9 +683,30 @@ mod tests {
         assert_eq!(run_report_arg(&a(&["app", "--run-report", "--other"])), None);
         assert_eq!(run_report_arg(&a(&["app"])), None);
     }
+    // A dummy folder with the kit's own validator copied in (the same files a user's folder gets from the kit).
+    fn kit_folder(name: &str) -> PathBuf {
+        let root = tmp(name);
+        let scripts = root.join("--settings").join("scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kit/_TEMPLATE/--settings/scripts");
+        for entry in fs::read_dir(kit).unwrap().flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "py") { fs::copy(&p, scripts.join(entry.file_name())).unwrap(); }
+        }
+        root
+    }
+    // The kit's own dummy sample report (run_smoke_test.SAMPLE_LAPORAN), printed by the kit's Python.
+    fn kit_sample_report(root: &Path) -> String {
+        let py = crate::pyfind::for_kit_scripts().expect("python for the kit scripts");
+        let code = "import json,sys; sys.path.insert(0, sys.argv[1]); import run_smoke_test as r; print(json.dumps(r.SAMPLE_LAPORAN, ensure_ascii=False))";
+        let out = Command::new(py).arg("-c").arg(code).arg(root.join("--settings").join("scripts")).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
     #[test]
-    fn a_report_of_today_is_found_and_other_days_are_not() {
-        let root = tmp("rep");
+    fn a_report_counts_only_when_the_kit_validator_accepts_it() {
+        let root = kit_folder("rep");
         let day = NaiveDate::from_ymd_opt(2026, 11, 9).unwrap();
         assert!(!report_exists_on(&root, day));
         let d = root.join("02_workflow/Laporan_Pagi/2026-11-09");
@@ -666,9 +716,32 @@ mod tests {
         let report = d.join("2026-11-09_Laporan_Pagi.json");
         fs::write(&report, "{\"rekomendasi\": [").unwrap();
         assert!(!report_exists_on(&root, day), "a truncated JSON file is not a finished report");
-        fs::write(report, "{}").unwrap();
-        assert!(report_exists_on(&root, day));
+        // the bug QA found: an empty object was counted as a finished report
+        fs::write(&report, "{}").unwrap();
+        assert!(!report_exists_on(&root, day), "an empty object is not a finished report");
+        // missing required fields and wrong types, like the kit validator rejects
+        let mut missing = serde_json::from_str::<serde_json::Value>(&kit_sample_report(&root)).unwrap();
+        missing.as_object_mut().unwrap().remove("rekomendasi");
+        fs::write(&report, missing.to_string()).unwrap();
+        assert!(!report_exists_on(&root, day), "a report without rekomendasi is not finished");
+        let mut wrong = serde_json::from_str::<serde_json::Value>(&kit_sample_report(&root)).unwrap();
+        wrong["ambang_skor"] = serde_json::json!("80");
+        fs::write(&report, wrong.to_string()).unwrap();
+        assert!(!report_exists_on(&root, day), "a text score instead of a number is not finished");
+        // the kit's valid sample is accepted, and other days are not
+        // (the kit validator also wants the report's own date to be a past date that equals its folder name)
+        let sample_on = |date: &str| { let mut v = serde_json::from_str::<serde_json::Value>(&kit_sample_report(&root)).unwrap(); v["tanggal"] = date.into(); v.to_string() };
+        fs::write(&report, sample_on("2026-11-09")).unwrap();
+        assert!(report_exists_on(&root, day), "a report the kit validator accepts is finished");
         assert!(!report_exists_on(&root, NaiveDate::from_ymd_opt(2026, 11, 10).unwrap()));
+    }
+    #[test]
+    fn without_the_kit_validator_no_report_counts() {
+        let root = tmp("rep-noscript");
+        let d = root.join("02_workflow/Laporan_Pagi/2026-11-09");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("2026-11-09_Laporan_Pagi.json"), "{}").unwrap();
+        assert!(!report_exists_on(&root, NaiveDate::from_ymd_opt(2026, 11, 9).unwrap()));
     }
     #[test]
     fn keywords_are_required_before_a_run() {
