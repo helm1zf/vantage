@@ -133,5 +133,106 @@ async function open(extra){
  t(await p.evaluate(()=>document.getElementById('schT').value==='08:25'),'the time of the refused task stays (08:25)');
  await p.close(); await r.b.close();
 
+ // 16. the last scheduled run failed: Try again starts the scheduler's run again (sched_run_now). It does not re-register the task, sends nothing to Nova and opens no chat.
+ // The finished result is not injected before the click: it is written by the run, and the page shows it when it reads sched_status again.
+ const failing={supported:true,registered:true,time:'07:00',last_end:1999000000,last_ok:false,last_error:'Sinta crashed: disk unavailable'};
+ r=await open({nova_status:{installed:true,logged_in:true},sched_status:failing,sched_run_now:{started:true}}); p=r.p;
+ let before=await sent(p);
+ t(await p.evaluate(()=>!!document.querySelector('#lpSched [data-act="retry"]')),'a failed scheduled run offers Try again in the schedule card');
+ await p.click('#lpSched [data-act="retry"]'); await p.waitForTimeout(500);
+ const runCalls=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_run_now').length);
+ const setCalls=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_set').length);
+ t(runCalls===1&&setCalls===0,'Try again calls sched_run_now once and does not re-register the task (run '+runCalls+', set '+setCalls+')');
+ t(await sent(p)===before,'Try again sends nothing to Nova and opens no chat');
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(/has started/.test(sl)&&/Sinta crashed/.test(sl),'a started retry says so and keeps the old failure until the run writes its result: "'+sl.slice(0,120)+'"');
+ await p.evaluate(()=>{ window.__extra.sched_status={supported:true,registered:true,time:'07:00',last_end:1999000100,last_ok:true}; });
+ await p.click('nav a[data-view="dash"]'); await p.waitForTimeout(300);
+ await p.click('nav a[data-view="laporan"]'); await p.waitForTimeout(700);
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(!/Last run failed/.test(sl)&&!/has started/.test(sl),'reopening the page reads sched_status and shows the finished run, without the failure: "'+sl.slice(0,100)+'"');
+ await p.close(); await r.b.close();
+
+ // 17. a retry that cannot start (the app refuses, or an older app has no sched_run_now): the old failure stays, the reason shows, Try again stays, nothing opens
+ r=await open({nova_status:{installed:true,logged_in:true},sched_status:failing,sched_run_now:{started:false,reason:'Fixture: the run could not start',can_retry:true}}); p=r.p;
+ before=await sent(p);
+ await p.click('#lpSched [data-act="retry"]'); await p.waitForTimeout(500);
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(/Sinta crashed/.test(sl)&&/Fixture: the run could not start/.test(sl),'a retry that cannot start keeps the old failure and shows the reason: "'+sl.slice(0,120)+'"');
+ t(await p.evaluate(()=>!!document.querySelector('#lpSched [data-act="retry"]')),'a retry that can be tried again still offers Try again');
+ t(await sent(p)===before,'a retry that cannot start sends nothing to Nova and opens no chat');
+ await p.close(); await r.b.close();
+
+ // 18. the command call itself fails: the old failure stays, the card says the retry could not start
+ r=await open({nova_status:{installed:true,logged_in:true},sched_status:failing,sched_run_now:{__throw:'unknown command sched_run_now'}}); p=r.p;
+ await p.click('#lpSched [data-act="retry"]'); await p.waitForTimeout(500);
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(/Sinta crashed/.test(sl)&&/could not start/.test(sl),'when the retry call fails the old failure stays and says it could not start: "'+sl.slice(0,120)+'"');
+ await p.close(); await r.b.close();
+
+ // 19. while the scheduler's run is going on (sched_status running:true) the failed-run card offers no Try again and says a run is going on
+ r=await open({nova_status:{installed:true,logged_in:true},sched_status:{...failing,running:true}}); p=r.p;
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(/A run is going on now/.test(sl)&&!(await p.evaluate(()=>!!document.querySelector('#lpSched [data-act="retry"]'))),'a running scheduler offers no Try again and says a run is going on');
+ await p.close(); await r.b.close();
+
+ // 20. retry -> running -> new result on the report page that stays open (no reopen): a double click starts one request, the page reads sched_status while
+ // the run goes on and shows the new result by itself, leaving the page stops the reading, and nothing opens a chat or sends to Nova
+ r=await open({nova_status:{installed:true,logged_in:true},sched_status:failing,sched_run_now:{started:true}}); p=r.p;
+ before=await sent(p);
+ await p.evaluate(()=>{ const b=document.querySelector('#lpSched [data-act="retry"]'); if(b){ b.click(); b.click(); } });
+ await p.waitForTimeout(400);
+ const dblCalls=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_run_now').length);
+ t(dblCalls===1,'a double click starts one retry request (sched_run_now called '+dblCalls+' time(s))');
+ t(!(await p.evaluate(()=>!!document.querySelector('#lpSched [data-act="retry"]'))),'while the retry is going on, Try again is not offered');
+ await p.evaluate(()=>{ window.__extra.sched_status={supported:true,registered:true,time:'07:00',last_end:1999000000,last_ok:false,last_error:'Sinta crashed: disk unavailable',running:true}; });
+ await p.waitForTimeout(5800);
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(/A run is going on now/.test(sl),'the open card shows the run as going on, without a reopen: "'+sl.slice(0,120)+'"');
+ await p.click('nav a[data-view="dash"]'); await p.waitForTimeout(300);
+ const c1=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_status').length);
+ await p.waitForTimeout(5800);
+ const c2=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_status').length);
+ t(c1===c2,'leaving the report page stops reading sched_status ('+c1+' then '+c2+')');
+ await p.evaluate(()=>{ window.__extra.sched_status={supported:true,registered:true,time:'07:00',last_end:1999000100,last_ok:true,running:false}; });
+ await p.click('nav a[data-view="laporan"]'); await p.waitForTimeout(5800);
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(!/Last run failed/.test(sl)&&!/going on|has started/.test(sl),'the new result shows on its own when the page is back, with no failure or progress left: "'+sl.slice(0,100)+'"');
+ t(await sent(p)===before,'the retry sent nothing to Nova and opened no chat');
+ await p.close(); await r.b.close();
+
+ // 21. a run longer than the old 5-minute cap: with a simulated clock, 12 minutes after Try again the open card still follows the run
+ // (the backend reports running), then the new result shows on the same page, without a reopen. The Rust side may wait 10 minutes between attempts.
+ r=await open({nova_status:{installed:true,logged_in:true},sched_status:failing,sched_run_now:{started:true}}); p=r.p;
+ await p.clock.install();
+ await p.click('#lpSched [data-act="retry"]'); await p.clock.runFor(1000);
+ await p.evaluate((f)=>{ window.__extra.sched_status=Object.assign({},f,{running:true}); }, failing);
+ let reads0=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_status').length);
+ await p.clock.runFor(12*60*1000);
+ let reads1=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_status').length);
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(reads1-reads0>=100&&/A run is going on now/.test(sl),'after 12 minutes the open card still follows the run ('+(reads1-reads0)+' reads): "'+sl.slice(0,100)+'"');
+ await p.evaluate(()=>{ window.__extra.sched_status={supported:true,registered:true,time:'07:00',last_end:1999000100,last_ok:true,running:false}; });
+ await p.clock.runFor(6000);
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(!/Last run failed|going on|has started/.test(sl),'the new result shows on the same open page, with no failure or progress left: "'+sl.slice(0,100)+'"');
+ await p.close(); await r.b.close();
+
+ // 22. the backend never confirms the retry: with a simulated clock the card says so after the confirm window, claims no success, and Check again reads the status
+ r=await open({nova_status:{installed:true,logged_in:true},sched_status:failing,sched_run_now:{started:true}}); p=r.p;
+ await p.clock.install();
+ await p.click('#lpSched [data-act="retry"]'); await p.clock.runFor(4*60*1000);
+ sl=await p.evaluate(()=>document.getElementById('lpSched').innerText.replace(/\s+/g,' '));
+ t(/has not confirmed the retry/.test(sl)&&!/Vantage has started|going on|succeeded|worked/i.test(sl)&&await p.evaluate(()=>!!document.querySelector('#lpSched [data-act="sched-retry"]')),'a retry the backend never confirms says so, claims no success and offers Check again: "'+sl.slice(0,120)+'"');
+ t(/Sinta crashed/.test(sl),'the old failure stays visible while the retry is unconfirmed');
+ const reads2=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_status').length);
+ await p.clock.runFor(60*1000);
+ const reads3=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_status').length);
+ t(reads2===reads3,'reading stops once the retry is unconfirmed ('+reads2+' then '+reads3+')');
+ await p.click('#lpSched [data-act="sched-retry"]'); await p.clock.runFor(1000);
+ const reads4=await p.evaluate(()=>window.__calls.filter(c=>c.cmd==='sched_status').length);
+ t(reads4>reads3,'Check again reads the status now');
+ await p.close(); await r.b.close();
+
  console.log(bad?('FAILED '+bad+' (passed '+ok+')'):('report_run: all '+ok+' checks passed')); process.exit(bad?1:0);
 })();
