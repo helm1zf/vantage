@@ -362,6 +362,7 @@ class NoStaleConcepts(unittest.TestCase):
         ("Nova DILARANG", "the interview coach is Laras"),
         ("Sikap Mental Nova", "the interview coach is Laras"),
         ("kamu tidak membuat apa pun", "the app creates the user folder; a ZIP start is the only exception (first_run langkah 0)"),
+        ("cocok dengan nama user", "the user folder is the active profile path from the app, never guessed from a name"),
         ("folder user baru (salinan", "the app creates the user folder; a ZIP start is the only exception (first_run langkah 0)"),
     ]
     def test_no_stale_phrase_is_left_in_the_kit(self):
@@ -555,14 +556,15 @@ class FolderAndHandoffRules(unittest.TestCase):
     """Dec 2026 rules: desktop uses the folder the app made (never copy or overwrite); the ZIP path has explicit conditions;
     install is a separate, asked-once step."""
     def read(self, *parts):
-        return open(os.path.join(TEMPLATE, *parts), encoding="utf-8").read()
+        # collapse line wraps so phrases can be checked as written in one sentence
+        return " ".join(open(os.path.join(TEMPLATE, *parts), encoding="utf-8").read().split())
 
     def test_first_run_has_folder_step_with_zip_conditions(self):
         t = self.read("--settings", "onboarding", "first_run.md")
         self.assertIn("## Langkah 0", t)
-        self.assertIn("Pakai folder itu", t)
+        self.assertIn("path profil aktif yang diberikan aplikasi", t)
         self.assertIn("Jalur ZIP", t)
-        self.assertIn("tidak ada folder user di samping `_TEMPLATE/`", t)
+        self.assertIn("tidak ada profil aktif dari aplikasi DAN user bilang dia membuka dari ZIP", t)
         self.assertIn("Tanya sekali dulu", t)
 
     def test_nova_card_does_not_create_the_user_folder(self):
@@ -604,6 +606,25 @@ class FolderAndHandoffRules(unittest.TestCase):
         self.assertIn("Boleh aku pasang?", t)
         self.assertIn("jawaban eksplisit", t)
 
+
+    def test_desktop_uses_the_active_profile_path_exactly(self):
+        t = self.read("--settings", "onboarding", "first_run.md")
+        self.assertIn("path profil aktif yang diberikan aplikasi", t)
+        self.assertIn("persis apa adanya", t)
+        self.assertIn("profil standalone", t)
+        self.assertIn("nama bisa kembar", t)
+        self.assertIn("Jangan menebak", t)
+        self.assertIn("Tidak ada path aktif", t)
+
+    def test_zip_without_profile_routes_to_first_run(self):
+        root = open(os.path.join(ROOT, "kit", "CLAUDE.md"), encoding="utf-8").read()
+        self.assertIn("Tidak ada profil aktif dan user membuka dari ZIP", root)
+        self.assertIn("_TEMPLATE/--settings/onboarding/first_run.md` langkah 0", root)
+        self.assertIn("Jangan menebak dari `identity.json` atau nama user", root)
+
+    def test_nova_card_matches_the_active_path_rule(self):
+        t = self.read("--settings", "agents", "nova.md")
+        self.assertIn("path profil aktif dari aplikasi, persis apa adanya", t)
 
 if __name__ == "__main__":
     unittest.main()

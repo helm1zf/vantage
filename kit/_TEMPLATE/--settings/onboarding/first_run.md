@@ -18,17 +18,19 @@ sampai dibutuhkan.
 
 ---
 
-## Langkah 0 — Pilih folder user (sebelum apa pun)
+## Langkah 0 — Tentukan folder user (sebelum apa pun)
 
-- **Chat dari aplikasi Vantage (jalur utama):** folder user sudah dibuat aplikasi di samping `_TEMPLATE/` (folder yang punya
-  `02_workflow`; nama dari `identity.json`). **Pakai folder itu.** Jangan menyalin `_TEMPLATE/`, jangan membuat folder baru,
-  dan jangan menimpa `CLAUDE.md`, `status.md`, atau file user apa pun. Kalau ada lebih dari satu folder user, pakai yang
-  `identity.json`-nya cocok dengan nama user; kalau tidak jelas, tanya sekali.
-- **Jalur ZIP (paket dibuka di Claude Code atau Codex, bukan dari aplikasi):** hanya kalau user bilang dia membuka dari ZIP
-  DAN tidak ada folder user di samping `_TEMPLATE/`. Tanya sekali dulu: *"Kamu buka Vantage dari aplikasi, atau dari folder ZIP?"*
-  Kalau ZIP: salin `_TEMPLATE/` ke folder baru bernama sesuai nama user, tanpa menimpa apa pun, lalu lanjut. Kalau sudah ada
-  folder user, jangan salin lagi.
-- Tidak ada folder yang cocok dan user tidak bilang ZIP: jangan membuat apa-apa. Arahkan ke Langkah 2 (Open a Vantage folder
+- **Chat dari aplikasi Vantage (jalur utama):** pakai **path profil aktif yang diberikan aplikasi** untuk sesi ini, persis apa
+  adanya. Path itu bisa di samping `_TEMPLATE/`, bisa juga di tempat lain (profil standalone). **Jangan menebak** dari
+  `identity.json`, dari nama user, atau dari daftar folder: nama bisa kembar, dan yang dipakai hanya path dari aplikasi.
+  Jangan menyalin `_TEMPLATE/`, jangan membuat folder, dan jangan menimpa `CLAUDE.md`, `status.md`, atau file user apa pun.
+- **Chat dari aplikasi tapi tidak ada path profil aktif:** jangan memilih sendiri. Satu kalimat: minta user membuka profilnya di
+  aplikasi (Langkah 2: Open a Vantage folder…). Berhenti sampai path datang dari aplikasi.
+- **Jalur ZIP (paket dibuka di Claude Code atau Codex, bukan dari aplikasi):** hanya kalau tidak ada profil aktif dari
+  aplikasi DAN user bilang dia membuka dari ZIP. Tanya sekali dulu: *"Kamu buka Vantage dari aplikasi, atau dari folder ZIP?"*
+  Kalau ZIP: salin `_TEMPLATE/` ke folder baru bernama sesuai nama user, tanpa menimpa apa pun, lalu pakai folder itu sebagai
+  folder user. Kalau ada profil aktif atau folder itu sudah ada, jangan salin lagi.
+- Tidak ada path aktif dan user tidak bilang ZIP: jangan membuat apa-apa. Arahkan ke Langkah 2 (Open a Vantage folder
   atau Import account).
 
 ## Langkah 1 — Sapa dan baca keadaan

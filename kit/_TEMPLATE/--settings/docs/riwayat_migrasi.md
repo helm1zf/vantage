@@ -622,13 +622,13 @@ sekaligus. `onboarding/first_run.md` langkah 5 menggabungkan cek alat dengan pem
 kapan izin diminta.
 
 **Tindakan (urut):**
-1. **Replace wholesale** (sistem): `onboarding/first_run.md`. Langkah 0 baru: pakai folder yang dibuat aplikasi; jalur ZIP hanya kalau
-   user bilang buka dari ZIP dan tidak ada folder user di samping `_TEMPLATE/`. Langkah 5: cek (`doctor.py`, hanya membaca) dipisah dari
+1. **Replace wholesale** (sistem): `onboarding/first_run.md`. Langkah 0 baru: pakai path profil aktif yang diberikan aplikasi, persis
+   apa adanya (tanpa menebak dari `identity.json` atau nama); jalur ZIP hanya kalau tidak ada profil aktif dan user bilang buka dari ZIP. Langkah 5: cek (`doctor.py`, hanya membaca) dipisah dari
    pemasangan; pemasangan hanya setelah user bilang Ya (atau "Fix with Nova" untuk item itu); Tidak atau tidak menjawab → lanjut dengan
    input teks, tanpa bertanya lagi di sesi ini. Tombol "Fix with Nova" di aplikasi bukan izin pasang: hanya memulai pemeriksaan,
    dan pemasangan tetap menunggu Ya eksplisit di chat untuk item itu.
 2. **Replace wholesale** (sistem): `agents/nova.md`. Folder user tidak lagi dibuat Nova saat setup.
-3. **Replace wholesale** (paket): `CLAUDE.md` di root paket (poin 2: aplikasi sudah membuat folder; ZIP hanya lewat langkah 0).
+3. **Replace wholesale** (paket): `CLAUDE.md` di root paket (poin 1-2: folder user = path profil aktif dari aplikasi; ZIP tanpa profil lewat `_TEMPLATE/--settings/onboarding/first_run.md` langkah 0).
 4. Tidak ada data user yang diubah: `CLAUDE.md` user, `status.md`, dan semua file di `01_user_documents/` tetap. Jalankan `verify_consistency.py`.
 
 **Belum diubah (lihat catatan terpisah):** aturan serah-terima otomatis Arga→Bayu, Bayu→Tari, dan Sinta→Arga di `sop/tabel_arah.md`
