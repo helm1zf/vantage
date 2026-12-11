@@ -117,6 +117,14 @@ fn is_untouched_template(t: &str) -> bool {
     v["applications"].as_array().is_some_and(|a| a.is_empty()) && v["meta"]["last_updated"].as_str().unwrap_or("").is_empty()
 }
 
+// True when `t` (the primary's text) is the kit's untouched template while the file at `good` holds a valid copy with cards.
+// Read-only: the edit path uses it so a refused edit never touches the primary, the copy or any folder.
+fn template_over_copy(t: &str, good: &Path) -> bool {
+    is_untouched_template(t) && fs::read_to_string(good).ok().is_some_and(|g| {
+        serde_json::from_str::<serde_json::Value>(&g).ok().is_some_and(|v| v["applications"].is_array()) && !is_untouched_template(&g) && apps_in(&g) > 0
+    })
+}
+
 fn read_apps_checked(path: &Path) -> (Vec<AppItem>, AppsFile) {
     let parse = |p: &Path| -> Option<String> {
         let t = fs::read_to_string(p).ok()?;
@@ -138,7 +146,7 @@ fn read_apps_checked(path: &Path) -> (Vec<AppItem>, AppsFile) {
     if let Some(t) = parse(path) {
         let good = last_good_path(path);
         // The kit's empty template (no applications, never saved by the app or an agent) is not a "good copy" of anything: it never replaces one that holds cards.
-        let keep_good = is_untouched_template(&t) && parse(&good).is_some_and(|g| !is_untouched_template(&g) && apps_in(&g) > 0);
+        let keep_good = template_over_copy(&t, &good);
         // The template is already in place over a good copy with cards (an older version did that): not healthy, restorable on request.
         if keep_good { if let Some(c) = parse(&good) { return (apps_from_text(&c), AppsFile::TemplateOverCopy); } }
         if !keep_good && fs::read_to_string(&good).ok().as_deref() != Some(t.as_str()) { let _ = fs::write(&good, &t); }
@@ -1839,7 +1847,7 @@ fn read_apps_for_edit(root: &Path) -> Result<(String, serde_json::Value), String
     };
     match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(v) if v["applications"].is_array() => {
-            if read_apps_checked(&jp).1 == AppsFile::TemplateOverCopy {
+            if template_over_copy(&text, &last_good_path(&jp)) {
                 return Err("The tracker file (applications.json) is only the empty starting template, but a good copy with your applications exists: press \"Restore the last good copy\" on the Applications board, then try again. Nothing was changed.".into());
             }
             Ok((text, v))
@@ -2524,6 +2532,28 @@ mod tests {
         assert_eq!(v["applications"][0]["status"], "Interview R1");
         let new = root.join("02_workflow").join(v["applications"][0]["folder"].as_str().unwrap());
         assert!(new.join("cv.txt").is_file() && !folder.exists(), "the folder moved with the status");
+    }
+    #[test]
+    fn a_move_refused_for_a_stale_id_changes_no_byte_of_primary_backup_or_folders() {
+        let (root, _st, folder) = board_fixture("mv_stale");
+        let jp = apps_json(&root);
+        let other = r#"{"meta":{"last_updated":"2026-01-01"},"applications":[{"id":"1","perusahaan":"Older","status":"Applied","folder":""},{"id":"2","perusahaan":"Older2","status":"Applied","folder":""}]}"#;
+        fs::write(&jp, ONE_APP).unwrap();
+        fs::write(last_good_path(&jp), other).unwrap();
+        let snap = |root: &Path| -> Vec<(PathBuf, Vec<u8>)> {
+            let mut out = vec![];
+            fn walk(p: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+                let mut es: Vec<_> = fs::read_dir(p).unwrap().flatten().map(|e| e.path()).collect(); es.sort();
+                for e in es { if e.is_dir() { out.push((e.clone(), vec![])); walk(&e, out); } else { out.push((e.clone(), fs::read(&e).unwrap())); } }
+            }
+            walk(root, &mut out); out
+        };
+        let before = snap(&root);
+        let e = move_app_sync(&root, "999", "Interview R1", None, None, None).unwrap_err();
+        assert!(e.contains("not found"), "{e}");
+        assert!(set_next_sync(&root, "999", "x", "2026-12-31").is_err());
+        assert!(snap(&root) == before, "primary, backup and every folder are byte-for-byte as before");
+        nothing_moved(&root, &folder);
     }
     #[test]
     fn a_missing_tracker_file_is_called_missing_and_nothing_is_created_or_moved() {
